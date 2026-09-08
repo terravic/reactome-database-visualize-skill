@@ -36,22 +36,43 @@ uv run reactome_database/scripts/reactome_analysis.py analyze \
 **What this gives you**: A statistical summary filtering only pathways with a False Discovery Rate (FDR) below 5%, ensuring high statistical confidence.
 
 #### Example 3: Creating a Visual Dashboard and Pathway Diagram
-To turn your analysis results into an interactive visual dashboard that can be opened in any web browser:
+To turn your analysis results into an interactive visual dashboard with vector graphics that remain crisp at any zoom level:
 ```bash
-# 1. Export the diagram for a pathway of interest with your genes highlighted
+# 1. Export the diagram in vector SVG format with your genes highlighted
 uv run reactome_database/scripts/reactome_analysis.py diagram \
   --id R-HSA-6804754 \
   --highlight "TP53,MDM2" \
-  --format png \
-  --output output/pathway_diagram.png
+  --format svg \
+  --output output/pathway_diagram.svg
 
-# 2. Compile the interactive HTML dashboard
+# 2. Compile the interactive HTML dashboard with embedded vector diagram
 uv run reactome_database/scripts/reactome_analysis.py dashboard \
   --input output/enrichment_results.json \
-  --diagram output/pathway_diagram.png \
+  --diagram output/pathway_diagram.svg \
   --output output/dashboard.html
 ```
-**What this gives you**: An interactive web page with statistical bar charts, a searchable pathways table, a dark and light mode toggle, and your highlighted pathway diagram.
+**What this gives you**: An interactive web page with statistical bar charts, a searchable pathways table, a dark and light mode toggle, and an interactive pan and zoom vector pathway diagram that remains sharp at any magnification.
+
+### Using This Skill with AI Assistant Prompts
+
+Non-technical users do not need to run terminal commands manually. When this skill is active in an enterprise agent harness (such as Gemini Enterprise), you can interact directly using natural language prompts.
+
+#### Sample Prompts for Enterprise Agent Harnesses
+
+- **Scenario 1: Experimental Gene Signature and Overrepresentation Analysis**
+  > "I have an RNA-Seq dataset with significantly upregulated genes: TP53, BRCA1, EGFR, MYC, PTEN, RB1, and CDKN2A. Please perform an overrepresentation analysis using the Reactome skill, apply an FDR filter of 0.05, and provide a summary of the top enriched biological pathways."
+
+- **Scenario 2: End-to-End Interactive Visual Dashboard Generation**
+  > "Please analyze the gene list TP53, BRCA1, EGFR, MYC, PTEN with Reactome, export a pathway diagram for the top hit highlighting these genes, and generate a self-contained interactive web dashboard with statistical charts and sortable pathway tables."
+
+- **Scenario 3: Single Target Exploration and Pathway Mapping**
+  > "Using the Reactome skill, look up the identifier EGFR and tell me the primary signaling pathways and cellular cascades it participates in for Homo sapiens."
+
+- **Scenario 4: Biochemical Reaction and Complex Tracing**
+  > "Can you inspect the reaction 'Regulation of TP53 Expression' in Reactome and list all participating physical entities, complexes, and catalysts?"
+
+- **Scenario 5: Cross-Species Pathway Comparison**
+  > "Compare the pathway coverage of the human cell cycle against Saccharomyces cerevisiae (Yeast, Taxon ID 4932) and summarize the major conserved processes."
 
 ---
 
@@ -72,6 +93,7 @@ uv run reactome_database/scripts/reactome_analysis.py dashboard \
 .
 ├── LICENSE
 ├── README.md
+├── dashboard_sample.html
 ├── assets/
 │   └── workflow_overview.jpg
 ├── .licenses/
@@ -89,6 +111,7 @@ uv run reactome_database/scripts/reactome_analysis.py dashboard \
 ### Component Breakdown
 - `LICENSE`: The complete Apache License Version 2.0 terms.
 - `README.md`: Project documentation, non-technical introduction, and quickstart commands.
+- `dashboard_sample.html`: Pre-compiled, standalone sample dashboard to preview interactive functionality without running scripts.
 - `assets/`: Image assets and diagrams used for documentation.
 - `.licenses/`: Local directory recording terms of use acknowledgement.
 - `reactome_database/SKILL.md`: Skill instructions, biological species taxonomy IDs, common pathway identifiers, and multi-step recipes.
@@ -127,20 +150,20 @@ uv run reactome_database/scripts/reactome_analysis.py analyze \
   --output output/enrichment.json
 ```
 
-### 4. Export Pathway Diagram
+### 4. Export Pathway Diagram (Vector SVG)
 ```bash
 uv run reactome_database/scripts/reactome_analysis.py diagram \
   --id R-HSA-6804754 \
   --highlight "TP53,MDM2" \
-  --format png \
-  --output output/pathway_diagram.png
+  --format svg \
+  --output output/pathway_diagram.svg
 ```
 
 ### 5. Generate Interactive Visual Web Dashboard
 ```bash
 uv run reactome_database/scripts/reactome_analysis.py dashboard \
   --input output/enrichment.json \
-  --diagram output/pathway_diagram.png \
+  --diagram output/pathway_diagram.svg \
   --output output/dashboard.html
 ```
 

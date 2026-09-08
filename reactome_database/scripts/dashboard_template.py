@@ -1,7 +1,7 @@
 """Interactive HTML/CSS/JS Dashboard Generator for Reactome Analysis Results.
 
 Produces self-contained single-file dashboards with light/dark theme toggles,
-statistical charts, sortable data tables, and pathway diagram viewers.
+statistical charts, sortable data tables, and an interactive pan/zoom pathway diagram viewer.
 """
 
 from __future__ import annotations
@@ -19,20 +19,35 @@ def generate_dashboard_html(
     title: str = "Reactome Pathway Analysis Dashboard",
 ) -> str:
     """Generate self-contained HTML dashboard string from analysis data."""
+    raw_svg = ""
     diagram_b64 = ""
     diagram_mime = "image/png"
+
     if diagram_path and os.path.exists(diagram_path):
-        with open(diagram_path, "rb") as img_file:
-            raw_bytes = img_file.read()
-            diagram_b64 = base64.b64encode(raw_bytes).decode("ascii")
         if diagram_path.lower().endswith(".svg"):
-            diagram_mime = "image/svg+xml"
-        elif diagram_path.lower().endswith(".jpg") or diagram_path.lower().endswith(".jpeg"):
-            diagram_mime = "image/jpeg"
-        elif diagram_path.lower().endswith(".gif"):
-            diagram_mime = "image/gif"
+            with open(diagram_path, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read().strip()
+                if "<svg" in content:
+                    raw_svg = content[content.find("<svg"):]
+        else:
+            with open(diagram_path, "rb") as img_file:
+                raw_bytes = img_file.read()
+                diagram_b64 = base64.b64encode(raw_bytes).decode("ascii")
+            if diagram_path.lower().endswith(".jpg") or diagram_path.lower().endswith(".jpeg"):
+                diagram_mime = "image/jpeg"
+            elif diagram_path.lower().endswith(".gif"):
+                diagram_mime = "image/gif"
+            else:
+                diagram_mime = "image/png"
 
     json_str = json.dumps(data, indent=2)
+
+    if raw_svg:
+        diagram_element = f'<div id="diagram-view" class="diagram-vector-container" style="width: 100%; max-width: 100%; height: auto;">{raw_svg}</div>'
+    elif diagram_b64:
+        diagram_element = f'<img id="diagram-view" class="diagram-img" src="data:{diagram_mime};base64,{diagram_b64}" alt="Pathway Diagram" />'
+    else:
+        diagram_element = '<div style="color: var(--text-muted); font-size: 0.95rem; padding: 3rem;">No diagram image was attached during export. Use <code>diagram --id &lt;ST_ID&gt; --highlight &lt;GENE&gt;</code> to render diagram assets.</div>'
 
     return f"""<!DOCTYPE html>
 <html lang="en" data-theme="light">
@@ -44,9 +59,9 @@ def generate_dashboard_html(
     :root {{
       --bg-primary: #f8fafc;
       --bg-surface: #ffffff;
-      --bg-surface-elevated: #ffffff;
+      --bg-surface-elevated: #f1f5f9;
       --border-color: #e2e8f0;
-      --border-color-subtle: #f1f5f9;
+      --border-color-subtle: #edf2f7;
       --text-primary: #0f172a;
       --text-secondary: #475569;
       --text-muted: #94a3b8;
@@ -64,9 +79,9 @@ def generate_dashboard_html(
     }}
 
     [data-theme="dark"] {{
-      --bg-primary: #090d16;
+      --bg-primary: #0b0f19;
       --bg-surface: #111827;
-      --bg-surface-elevated: #1f2937;
+      --bg-surface-elevated: #1e293b;
       --border-color: #1f2937;
       --border-color-subtle: #182234;
       --text-primary: #f8fafc;
@@ -107,7 +122,6 @@ def generate_dashboard_html(
       gap: 1.5rem;
     }}
 
-    /* Header */
     header {{
       display: flex;
       justify-content: space-between;
@@ -150,7 +164,6 @@ def generate_dashboard_html(
       gap: 0.75rem;
     }}
 
-    /* Theme Toggle Button */
     .theme-toggle {{
       background: var(--bg-surface-elevated);
       border: 1px solid var(--border-color);
@@ -169,7 +182,6 @@ def generate_dashboard_html(
       border-color: var(--accent);
     }}
 
-    /* Stat Cards */
     .stats-grid {{
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
@@ -207,7 +219,6 @@ def generate_dashboard_html(
       color: var(--text-muted);
     }}
 
-    /* Dashboard Layout Grid */
     .content-grid {{
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -237,6 +248,8 @@ def generate_dashboard_html(
       align-items: center;
       border-bottom: 1px solid var(--border-color-subtle);
       padding-bottom: 0.75rem;
+      flex-wrap: wrap;
+      gap: 0.75rem;
     }}
 
     .card-title {{
@@ -245,40 +258,14 @@ def generate_dashboard_html(
       color: var(--text-primary);
     }}
 
-    /* SVG Chart */
     .chart-container {{
       width: 100%;
       min-height: 320px;
       display: flex;
       align-items: center;
       justify-content: center;
-      overflow-x: auto;
     }}
 
-    .chart-bar {{
-      fill: var(--accent);
-      rx: 4px;
-      transition: fill 0.2s, opacity 0.2s;
-      cursor: pointer;
-    }}
-
-    .chart-bar:hover {{
-      opacity: 0.85;
-      fill: var(--accent-hover);
-    }}
-
-    .chart-axis-text {{
-      fill: var(--text-secondary);
-      font-size: 11px;
-      font-family: var(--font-sans);
-    }}
-
-    .chart-axis-line {{
-      stroke: var(--border-color);
-      stroke-width: 1;
-    }}
-
-    /* Table Section */
     .table-controls {{
       display: flex;
       justify-content: space-between;
@@ -289,7 +276,6 @@ def generate_dashboard_html(
     .search-box {{
       flex: 1;
       min-width: 200px;
-      position: relative;
     }}
 
     .search-input {{
@@ -376,38 +362,141 @@ def generate_dashboard_html(
       color: var(--accent-text);
     }}
 
-    /* Diagram Viewer */
+    /* Interactive Diagram Viewer Section */
     .diagram-panel {{
       grid-column: 1 / -1;
     }}
 
-    .diagram-wrapper {{
+    .diagram-toolbar {{
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }}
+
+    .zoom-badge {{
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      font-weight: 600;
+      padding: 0.3rem 0.6rem;
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-color);
+      border-radius: 6px;
+      color: var(--text-secondary);
+    }}
+
+    .diagram-viewport {{
       background: var(--bg-surface-elevated);
       border: 1px solid var(--border-color);
       border-radius: 8px;
-      padding: 1rem;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      min-height: 380px;
       position: relative;
       overflow: hidden;
+      min-height: 480px;
+      height: 580px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: grab;
+      user-select: none;
+    }}
+
+    .diagram-viewport.dragging {{
+      cursor: grabbing;
+    }}
+
+    .diagram-viewport.fullscreen {{
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 100vw;
+      height: 100vh;
+      z-index: 99999;
+      border-radius: 0;
+      border: none;
+      background: var(--bg-primary);
+    }}
+
+    .diagram-stage {{
+      transform-origin: center center;
+      transition: transform 0.05s ease-out;
+      will-change: transform;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      max-width: 100%;
+      max-height: 100%;
+    }}
+
+    .diagram-vector-container svg {{
+      width: 100%;
+      max-width: 100%;
+      height: auto;
+      max-height: 520px;
+      display: block;
+    }}
+
+    .diagram-viewport.fullscreen .diagram-vector-container svg {{
+      max-height: 90vh;
     }}
 
     .diagram-img {{
       max-width: 100%;
-      max-height: 600px;
-      object-fit: contain;
-      border-radius: 6px;
-      box-shadow: var(--card-shadow);
-      transition: transform 0.3s ease;
+      max-height: 520px;
+      height: auto;
+      display: block;
+      border-radius: 4px;
+      pointer-events: none;
     }}
 
-    .diagram-toolbar {{
+    .highlight-chips-bar {{
       display: flex;
+      align-items: center;
       gap: 0.5rem;
-      margin-top: 0.75rem;
+      flex-wrap: wrap;
+      padding: 0.6rem 0.25rem 0.6rem 0.25rem;
+      margin-bottom: 0.5rem;
+      border-bottom: 1px solid var(--border-color-subtle);
+    }}
+
+    .gene-chip {{
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.25rem 0.6rem;
+      background: var(--accent-subtle);
+      color: var(--accent-text);
+      border: 1px solid var(--border-color);
+      border-radius: 6px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+      user-select: none;
+      transition: all 0.15s ease;
+    }}
+
+    .gene-chip:hover {{
+      border-color: var(--accent);
+      transform: translateY(-1px);
+    }}
+
+    .gene-chip.active {{
+      background: var(--accent);
+      color: #ffffff;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-subtle);
+    }}
+
+    .active-filter-banner {{
+      display: none;
+      padding: 0.6rem 1rem;
+      background: var(--accent-subtle);
+      color: var(--accent-text);
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      font-size: 0.85rem;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 0.5rem;
     }}
 
     .btn {{
@@ -419,6 +508,9 @@ def generate_dashboard_html(
       border: 1px solid var(--border-color);
       background: var(--bg-surface);
       color: var(--text-primary);
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
     }}
 
     .btn:hover {{
@@ -426,11 +518,22 @@ def generate_dashboard_html(
       color: var(--accent);
     }}
 
-    /* Tooltip */
+    .fullscreen-exit-btn {{
+      display: none;
+      position: absolute;
+      top: 1.25rem;
+      right: 1.25rem;
+      z-index: 100000;
+      background: var(--bg-surface);
+      box-shadow: var(--card-shadow);
+      padding: 0.5rem 1rem;
+      font-weight: 700;
+    }}
+
     #tooltip {{
       position: absolute;
       display: none;
-      background: var(--bg-surface-elevated);
+      background: var(--bg-surface);
       color: var(--text-primary);
       border: 1px solid var(--border-color);
       padding: 0.5rem 0.75rem;
@@ -438,31 +541,30 @@ def generate_dashboard_html(
       font-size: 0.8rem;
       box-shadow: 0 4px 6px rgba(0,0,0,0.2);
       pointer-events: none;
-      z-index: 100;
+      z-index: 100001;
     }}
   </style>
 </head>
 <body>
   <div id="tooltip"></div>
   <div class="container">
-    <!-- Header -->
     <header>
       <div class="header-left">
         <span class="logo-badge">REACTOME</span>
         <h1>{title}</h1>
       </div>
       <div class="header-right">
-        <button id="theme-btn" class="theme-toggle" onclick="toggleTheme()">
-          <span id="theme-text">Dark Mode</span>
+        <button id="theme-btn" class="theme-toggle" onclick="toggleTheme()" style="display: inline-flex; align-items: center; gap: 0.4rem;">
+          <svg id="theme-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <span id="theme-text">Dark</span>
         </button>
       </div>
     </header>
 
-    <!-- Stat Cards -->
     <div class="stats-grid">
       <div class="stat-card">
         <div class="stat-label">Enriched Pathways</div>
-        <div class="stat-value" id="stat-total-pathways">-</div>
+        <div class="stat-value" id="stat-total-pathways">0</div>
         <div class="stat-desc">Total matched biological pathways</div>
       </div>
       <div class="stat-card">
@@ -477,36 +579,33 @@ def generate_dashboard_html(
       </div>
       <div class="stat-card">
         <div class="stat-label">Identifier Coverage</div>
-        <div class="stat-value" id="stat-entities">-</div>
-        <div class="stat-desc">Total submitted entity hits</div>
+        <div class="stat-value" id="stat-entities">0</div>
+        <div class="stat-desc">Submitted entity hits mapped</div>
       </div>
     </div>
 
-    <!-- Charts & Tables Grid -->
     <div class="content-grid">
-      <!-- Chart Card -->
       <div class="card">
         <div class="card-header">
           <div class="card-title">Top Enriched Pathways (-log10 FDR)</div>
         </div>
         <div class="chart-container" id="bar-chart-container">
-          <!-- SVG Bar Chart Rendered by JavaScript -->
+          <!-- Populated by JavaScript -->
         </div>
       </div>
 
-      <!-- Hit Distribution / Info Card -->
       <div class="card">
         <div class="card-header">
           <div class="card-title">Analysis Configuration & Parameters</div>
         </div>
-        <div style="display: flex; flex-direction: column; gap: 0.75rem; font-size: 0.9rem;" id="analysis-info">
-          <!-- Info items populated by JS -->
+        <div class="chart-container" id="distribution-chart-container" style="flex-direction: column; gap: 1rem;">
+          <!-- Populated by JavaScript -->
         </div>
       </div>
     </div>
 
     <!-- Interactive Pathways Table Card -->
-    <div class="card">
+    <div class="card" id="pathways-table-card">
       <div class="card-header">
         <div class="card-title">Enriched Biological Pathways Table</div>
         <div class="table-controls">
@@ -521,6 +620,19 @@ def generate_dashboard_html(
           </select>
         </div>
       </div>
+
+      <!-- Candidate Entities Filter Bar -->
+      <div class="highlight-chips-bar" id="highlight-chips-container">
+        <span style="font-size: 0.8rem; font-weight: 600; color: var(--text-secondary);">Candidate Entities (Click to filter table):</span>
+        <!-- Populated by JavaScript -->
+      </div>
+
+      <!-- Active Gene Filter Banner -->
+      <div id="active-gene-banner" class="active-filter-banner">
+        <span>Filtering by Candidate Entity: <strong id="active-gene-name">-</strong> (<span id="active-gene-count">0</span> pathways)</span>
+        <button class="btn" style="padding: 0.2rem 0.5rem; font-size: 0.75rem;" onclick="clearActiveGeneFilter()">Clear Filter</button>
+      </div>
+
       <div class="table-wrapper">
         <table id="pathways-table">
           <thead>
@@ -541,40 +653,67 @@ def generate_dashboard_html(
       </div>
     </div>
 
-    <!-- Pathway Diagram Panel -->
+    <!-- Interactive Pathway Diagram Panel with Pan/Zoom and Controls -->
     <div class="card diagram-panel">
       <div class="card-header">
-        <div class="card-title">Pathway Diagram Visualization</div>
+        <div class="card-title" id="diagram-title-text">Pathway Diagram Visualization</div>
+        <div class="diagram-toolbar">
+          <button class="btn" onclick="zoomIn()" title="Zoom In">Zoom +</button>
+          <button class="btn" onclick="zoomOut()" title="Zoom Out">Zoom -</button>
+          <button class="btn" onclick="resetZoom()" title="Reset Zoom">Reset</button>
+          <span class="zoom-badge" id="zoom-level-badge">100%</span>
+          <button class="btn" id="fullscreen-btn" onclick="toggleFullscreen()" title="Toggle Fullscreen View">Fullscreen</button>
+        </div>
       </div>
-      <div class="diagram-wrapper">
-        {'<img id="diagram-view" class="diagram-img" src="data:' + diagram_mime + ';base64,' + diagram_b64 + '" alt="Pathway Diagram" />' if diagram_b64 else '<div style="color: var(--text-muted); font-size: 0.95rem;">No diagram image was attached during export. Use <code>diagram --id &lt;ST_ID&gt; --highlight &lt;GENE&gt;</code> to render diagram assets.</div>'}
+
+      <div class="diagram-viewport" id="diagram-viewport">
+        <button id="fullscreen-exit-btn" class="btn fullscreen-exit-btn" onclick="toggleFullscreen()" title="Exit Fullscreen (or press Escape)">
+          Exit Fullscreen (ESC)
+        </button>
+        <div class="diagram-stage" id="diagram-stage">
+          {diagram_element}
+        </div>
       </div>
     </div>
   </div>
 
-  <!-- Raw Analysis JSON Payload -->
   <script id="reactome-data" type="application/json">
 {json_str}
   </script>
 
   <script>
-    // State
     let analysisData = {{}};
     let pathwaysList = [];
-    let sortColumn = 5; // Default sort by FDR
+    let sortColumn = 5;
     let sortAsc = true;
-    let currentZoom = 1.0;
+    let activeSelectedGene = null;
+
+    // Pan & Zoom State
+    let zoomLevel = 1.0;
+    let panX = 0;
+    let panY = 0;
+    let isDragging = false;
+    let startX = 0;
+    let startY = 0;
+    let isFullscreen = false;
 
     function init() {{
       const raw = document.getElementById("reactome-data").textContent;
       try {{
         analysisData = JSON.parse(raw);
-        pathwaysList = analysisData.pathways || [];
+        if (Array.isArray(analysisData)) {{
+          pathwaysList = analysisData;
+        }} else if (analysisData.pathways && Array.isArray(analysisData.pathways)) {{
+          pathwaysList = analysisData.pathways;
+        }} else if (analysisData.results && Array.isArray(analysisData.results)) {{
+          pathwaysList = analysisData.results;
+        }} else {{
+          pathwaysList = [];
+        }}
       }} catch (e) {{
-        console.error("Could not parse embedded analysis data", e);
+        console.error("Could not parse analysis data", e);
       }}
 
-      // Init Theme from storage or system preference
       const savedTheme = localStorage.getItem("reactome_theme");
       if (savedTheme) {{
         setTheme(savedTheme);
@@ -584,7 +723,16 @@ def generate_dashboard_html(
 
       populateSummary();
       renderBarChart();
+      renderDistributionPanel();
       renderTable();
+      initDiagramInteractions();
+      renderGeneChips();
+
+      window.addEventListener("keydown", (e) => {{
+        if (e.key === "Escape" && isFullscreen) {{
+          toggleFullscreen();
+        }}
+      }});
     }}
 
     function toggleTheme() {{
@@ -598,12 +746,16 @@ def generate_dashboard_html(
       document.documentElement.setAttribute("data-theme", theme);
       localStorage.setItem("reactome_theme", theme);
       const text = document.getElementById("theme-text");
+      const icon = document.getElementById("theme-icon");
       if (theme === "dark") {{
-        text.textContent = "Switch to Light Mode";
+        if (text) text.textContent = "Light";
+        if (icon) icon.innerHTML = '<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>';
       }} else {{
-        text.textContent = "Switch to Dark Mode";
+        if (text) text.textContent = "Dark";
+        if (icon) icon.innerHTML = '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
       }}
-      renderBarChart(); // Re-render chart with active theme palette
+      renderBarChart();
+      renderDistributionPanel();
     }}
 
     function populateSummary() {{
@@ -612,73 +764,66 @@ def generate_dashboard_html(
 
       if (total > 0) {{
         const top = pathwaysList[0];
-        document.getElementById("stat-top-pathway").textContent = top.name || top.stId;
-        const topFdr = top.entities ? Number(top.entities.fdr).toExponential(3) : "N/A";
+        document.getElementById("stat-top-pathway").textContent = top.name || top.stId || "-";
+        const topFdr = top.entities && top.entities.fdr !== undefined ? Number(top.entities.fdr).toExponential(3) : "N/A";
         document.getElementById("stat-top-fdr").textContent = "FDR: " + topFdr;
       }}
 
       const summary = analysisData.summary || {{}};
       const token = summary.token || "N/A";
-      document.getElementById("stat-token").textContent = token.length > 16 ? token.substring(0, 16) + "..." : token;
-      document.getElementById("stat-token").title = token;
+      const tokenElem = document.getElementById("stat-token");
+      tokenElem.textContent = token.length > 16 ? token.substring(0, 16) + "..." : token;
+      tokenElem.title = token;
 
-      const identifiersCount = analysisData.identifiers ? analysisData.identifiers.length : "N/A";
+      const identifiersCount = Array.isArray(analysisData.identifiers) ? analysisData.identifiers.length : total;
       document.getElementById("stat-entities").textContent = identifiersCount;
-
-      // Analysis info
-      const infoContainer = document.getElementById("analysis-info");
-      const items = [
-        {{ label: "Analysis Type", value: summary.type || "OVERREPRESENTATION" }},
-        {{ label: "Species Projection", value: summary.projection ? "Enabled" : "Disabled" }},
-        {{ label: "Interactors Included", value: summary.interactors ? "Yes" : "No" }},
-        {{ label: "Include Disease Pathways", value: summary.includeDisease ? "Yes" : "No" }},
-      ];
-      infoContainer.innerHTML = items.map(item => `
-        <div style="display: flex; justify-content: space-between; border-bottom: 1px solid var(--border-color-subtle); padding-bottom: 0.4rem;">
-          <span style="color: var(--text-secondary); font-weight: 500;">${{item.label}}:</span>
-          <span style="font-weight: 600; color: var(--text-primary);">${{item.value}}</span>
-        </div>
-      `).join("");
     }}
 
     function renderBarChart() {{
       const container = document.getElementById("bar-chart-container");
       if (!pathwaysList || pathwaysList.length === 0) {{
-        container.innerHTML = '<div style="color: var(--text-muted);">No enriched pathways to plot.</div>';
+        container.innerHTML = '<div style="color: var(--text-muted); padding: 2rem;">No enriched pathway data available to chart.</div>';
         return;
       }}
 
       const top10 = pathwaysList.slice(0, 10);
       const scores = top10.map(p => {{
-        const fdr = (p.entities && p.entities.fdr) ? Math.max(Number(p.entities.fdr), 1e-15) : 1.0;
-        return -Math.log10(fdr);
+        if (p.entities && p.entities.fdr !== undefined && p.entities.fdr !== null) {{
+          const fdrVal = Math.max(Number(p.entities.fdr), 1e-15);
+          return -Math.log10(fdrVal);
+        }}
+        return 1.0;
       }});
 
       const maxScore = Math.max(...scores, 1.0);
-      const width = 600;
-      const height = 300;
-      const barHeight = 20;
-      const gap = 8;
+      const width = 580;
+      const height = Math.max(top10.length * 30 + 40, 260);
+      const barHeight = 18;
+      const gap = 12;
       const leftMargin = 220;
-      const rightMargin = 40;
+      const rightMargin = 50;
       const plotWidth = width - leftMargin - rightMargin;
 
-      let svg = `<svg viewBox="0 0 ${{width}} ${{height}}" style="width: 100%; height: auto; font-family: var(--font-sans);">`;
+      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+      const barFill = isDark ? "#38bdf8" : "#2563eb";
+      const textFill = isDark ? "#94a3b8" : "#475569";
+      const scoreFill = isDark ? "#f8fafc" : "#0f172a";
+
+      let svg = `<svg viewBox="0 0 ${{width}} ${{height}}" style="width: 100%; height: 100%; font-family: var(--font-sans);" xmlns="http://www.w3.org/2000/svg">`;
 
       top10.forEach((p, idx) => {{
         const y = 20 + idx * (barHeight + gap);
         const score = scores[idx];
-        const barW = Math.max((score / maxScore) * plotWidth, 4);
-        const name = (p.name || p.stId).length > 28 ? (p.name || p.stId).substring(0, 26) + "..." : (p.name || p.stId);
-        const fdrText = (p.entities && p.entities.fdr) ? Number(p.entities.fdr).toExponential(2) : "N/A";
+        const barW = Math.max((score / maxScore) * plotWidth, 6);
+        const rawName = p.name || p.stId || ("Pathway " + (idx + 1));
+        const cleanName = rawName.length > 28 ? rawName.substring(0, 26) + "..." : rawName;
 
         svg += `
-          <text x="${{leftMargin - 10}}" y="${{y + 14}}" text-anchor="end" class="chart-axis-text" title="${{p.name}}">${{name}}</text>
-          <rect x="${{leftMargin}}" y="${{y}}" width="${{barW}}" height="${{barHeight}}" class="chart-bar"
-                data-name="${{p.name}}" data-fdr="${{fdrText}}" data-score="${{score.toFixed(2)}}"
-                onmousemove="showTooltip(event, '${{p.name}}', 'FDR: ${{fdrText}} (-log10: ${{score.toFixed(2)}})')"
-                onmouseout="hideTooltip()"></rect>
-          <text x="${{leftMargin + barW + 8}}" y="${{y + 14}}" class="chart-axis-text" style="font-weight: 600;">${{score.toFixed(1)}}</text>
+          <g class="bar-group" style="cursor: pointer;" onclick="filterByPathwayName('${{rawName.replace(/'/g, "\\\\\\'")}}')">
+            <text x="${{leftMargin - 10}}" y="${{y + 13}}" text-anchor="end" fill="${{textFill}}" font-size="11px">${{cleanName}}</text>
+            <rect x="${{leftMargin}}" y="${{y}}" width="${{barW}}" height="${{barHeight}}" rx="4" fill="${{barFill}}" opacity="0.9"></rect>
+            <text x="${{leftMargin + barW + 8}}" y="${{y + 13}}" fill="${{scoreFill}}" font-size="11px" font-weight="600">${{score.toFixed(1)}}</text>
+          </g>
         `;
       }});
 
@@ -686,26 +831,93 @@ def generate_dashboard_html(
       container.innerHTML = svg;
     }}
 
+    function renderDistributionPanel() {{
+      const container = document.getElementById("distribution-chart-container");
+      const summary = analysisData.summary || {{}};
+      const total = pathwaysList.length;
+      const sigCount = pathwaysList.filter(p => p.entities && Number(p.entities.fdr) <= 0.05).length;
+      const sigPercent = total > 0 ? Math.round((sigCount / total) * 100) : 0;
+
+      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+      const circleTrack = isDark ? "#1e293b" : "#e2e8f0";
+      const circleAccent = isDark ? "#38bdf8" : "#2563eb";
+      const textPrimary = isDark ? "#f8fafc" : "#0f172a";
+      const textSecondary = isDark ? "#94a3b8" : "#475569";
+
+      const radius = 45;
+      const circ = 2 * Math.PI * radius;
+      const offset = circ - (sigPercent / 100) * circ;
+
+      const graphicHtml = `
+        <div style="display: flex; align-items: center; justify-content: space-around; width: 100%; padding: 0.5rem 0;">
+          <svg width="120" height="120" viewBox="0 0 120 120">
+            <circle cx="60" cy="60" r="${{radius}}" stroke="${{circleTrack}}" stroke-width="12" fill="none" />
+            <circle cx="60" cy="60" r="${{radius}}" stroke="${{circleAccent}}" stroke-width="12" fill="none"
+                    stroke-dasharray="${{circ}}" stroke-dashoffset="${{offset}}" stroke-linecap="round"
+                    transform="rotate(-90 60 60)" />
+            <text x="60" y="58" text-anchor="middle" dominant-baseline="middle" font-size="20px" font-weight="700" fill="${{textPrimary}}">${{sigPercent}}%</text>
+            <text x="60" y="76" text-anchor="middle" font-size="10px" fill="${{textSecondary}}">FDR &le; 0.05</text>
+          </svg>
+          <div style="display: flex; flex-direction: column; gap: 0.4rem; font-size: 0.85rem;">
+            <div><span style="font-weight: 600; color: ${{textPrimary}};">${{sigCount}}</span> <span style="color: ${{textSecondary}};">Significant Pathways</span></div>
+            <div><span style="font-weight: 600; color: ${{textPrimary}};">${{total - sigCount}}</span> <span style="color: ${{textSecondary}};">Sub-threshold Pathways</span></div>
+            <div><span style="font-weight: 600; color: ${{textPrimary}};">${{summary.type || "OVERREPRESENTATION"}}</span></div>
+          </div>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 0.4rem; width: 100%; font-size: 0.85rem; border-top: 1px solid var(--border-color-subtle); padding-top: 0.75rem;">
+          <div style="display: flex; justify-content: space-between;">
+            <span style="color: var(--text-secondary);">Species Projection:</span>
+            <span style="font-weight: 600; color: var(--text-primary);">${{summary.projection ? "Enabled" : "Standard"}}</span>
+          </div>
+          <div style="display: flex; justify-content: space-between;">
+            <span style="color: var(--text-secondary);">Interactors Included:</span>
+            <span style="font-weight: 600; color: var(--text-primary);">${{summary.interactors ? "Yes" : "No"}}</span>
+          </div>
+          <div style="display: flex; justify-content: space-between;">
+            <span style="color: var(--text-secondary);">Disease Pathways:</span>
+            <span style="font-weight: 600; color: var(--text-primary);">${{summary.includeDisease ? "Included" : "Excluded"}}</span>
+          </div>
+        </div>
+      `;
+      container.innerHTML = graphicHtml;
+    }}
+
     function renderTable() {{
       const tbody = document.getElementById("table-body");
-      const searchVal = (document.getElementById("search-input").value || "").toLowerCase();
-      const fdrMax = parseFloat(document.getElementById("fdr-filter").value || "1.0");
+      const searchInput = document.getElementById("search-input");
+      const searchVal = searchInput ? (searchInput.value || "").toLowerCase() : "";
+      const fdrSelect = document.getElementById("fdr-filter");
+      const fdrMax = fdrSelect ? parseFloat(fdrSelect.value || "1.0") : 1.0;
 
       const filtered = pathwaysList.filter(p => {{
         const name = (p.name || "").toLowerCase();
         const stId = (p.stId || "").toLowerCase();
-        const fdr = p.entities ? Number(p.entities.fdr) : 1.0;
-        return (name.includes(searchVal) || stId.includes(searchVal)) && fdr <= fdrMax;
+        const fdr = p.entities && p.entities.fdr !== undefined ? Number(p.entities.fdr) : 1.0;
+
+        let geneMatch = true;
+        if (activeSelectedGene) {{
+          const geneLower = activeSelectedGene.toLowerCase();
+          const inName = name.includes(geneLower);
+          const inExp = p.entities && Array.isArray(p.entities.exp) && p.entities.exp.some(e => String(e).toLowerCase() === geneLower);
+          geneMatch = inName || inExp;
+        }}
+
+        return (name.includes(searchVal) || stId.includes(searchVal)) && fdr <= fdrMax && geneMatch;
       }});
 
+      if (filtered.length === 0) {{
+        tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: var(--text-muted); padding: 2rem;">No matching pathways found for current filters.</td></tr>';
+        return;
+      }}
+
       tbody.innerHTML = filtered.map(p => {{
-        const stId = p.stId || "";
-        const name = p.name || "";
-        const found = p.entities ? p.entities.found : "-";
-        const total = p.entities ? p.entities.total : "-";
-        const ratio = p.entities && p.entities.ratio ? Number(p.entities.ratio).toFixed(4) : "-";
-        const pval = p.entities ? Number(p.entities.pValue).toExponential(3) : "-";
-        const fdr = p.entities ? Number(p.entities.fdr).toExponential(3) : "-";
+        const stId = p.stId || "-";
+        const name = p.name || "-";
+        const found = p.entities && p.entities.found !== undefined ? p.entities.found : "-";
+        const total = p.entities && p.entities.total !== undefined ? p.entities.total : "-";
+        const ratio = p.entities && p.entities.ratio !== undefined ? Number(p.entities.ratio).toFixed(4) : "-";
+        const pval = p.entities && p.entities.pValue !== undefined ? Number(p.entities.pValue).toExponential(3) : "-";
+        const fdr = p.entities && p.entities.fdr !== undefined ? Number(p.entities.fdr).toExponential(3) : "-";
 
         return `
           <tr>
@@ -717,7 +929,7 @@ def generate_dashboard_html(
             <td><span class="badge badge-fdr">${{fdr}}</span></td>
             <td>
               <a href="https://reactome.org/content/detail/${{stId}}" target="_blank" rel="noopener noreferrer" class="btn" style="text-decoration: none; padding: 0.25rem 0.5rem;">
-                Open ↗
+                Open
               </a>
             </td>
           </tr>
@@ -727,6 +939,15 @@ def generate_dashboard_html(
 
     function filterTable() {{
       renderTable();
+    }}
+
+    function filterByPathwayName(pathwayName) {{
+      const searchInput = document.getElementById("search-input");
+      if (searchInput) {{
+        searchInput.value = pathwayName;
+        renderTable();
+        document.getElementById("pathways-table-card").scrollIntoView({{ behavior: "smooth" }});
+      }}
     }}
 
     function sortTable(colIdx) {{
@@ -741,10 +962,10 @@ def generate_dashboard_html(
         let vA, vB;
         if (colIdx === 0) {{ vA = a.stId || ""; vB = b.stId || ""; }}
         else if (colIdx === 1) {{ vA = a.name || ""; vB = b.name || ""; }}
-        else if (colIdx === 2) {{ vA = (a.entities ? a.entities.found : 0); vB = (b.entities ? b.entities.found : 0); }}
-        else if (colIdx === 3) {{ vA = (a.entities ? a.entities.ratio : 0); vB = (b.entities ? b.entities.ratio : 0); }}
-        else if (colIdx === 4) {{ vA = (a.entities ? a.entities.pValue : 1); vB = (b.entities ? b.entities.pValue : 1); }}
-        else if (colIdx === 5) {{ vA = (a.entities ? a.entities.fdr : 1); vB = (b.entities ? b.entities.fdr : 1); }}
+        else if (colIdx === 2) {{ vA = (a.entities && a.entities.found) || 0; vB = (b.entities && b.entities.found) || 0; }}
+        else if (colIdx === 3) {{ vA = (a.entities && a.entities.ratio) || 0; vB = (b.entities && b.entities.ratio) || 0; }}
+        else if (colIdx === 4) {{ vA = (a.entities && a.entities.pValue) || 1; vB = (b.entities && b.entities.pValue) || 1; }}
+        else if (colIdx === 5) {{ vA = (a.entities && a.entities.fdr) || 1; vB = (b.entities && b.entities.fdr) || 1; }}
 
         if (typeof vA === "string") {{
           return sortAsc ? vA.localeCompare(vB) : vB.localeCompare(vA);
@@ -755,17 +976,151 @@ def generate_dashboard_html(
       renderTable();
     }}
 
-    function showTooltip(event, title, desc) {{
-      const tt = document.getElementById("tooltip");
-      tt.innerHTML = `<strong>${{title}}</strong><br/><span style="color: var(--text-secondary);">${{desc}}</span>`;
-      tt.style.display = "block";
-      tt.style.left = (event.pageX + 12) + "px";
-      tt.style.top = (event.pageY + 12) + "px";
+    // =========================================================================
+    // Pan & Zoom Engine
+    // =========================================================================
+
+    function initDiagramInteractions() {{
+      const viewport = document.getElementById("diagram-viewport");
+      if (!viewport) return;
+
+      viewport.addEventListener("mousedown", (e) => {{
+        if (e.target && (e.target.id === "fullscreen-exit-btn" || e.target.classList.contains("btn"))) return;
+        isDragging = true;
+        startX = e.clientX - panX;
+        startY = e.clientY - panY;
+        viewport.classList.add("dragging");
+      }});
+
+      window.addEventListener("mousemove", (e) => {{
+        if (!isDragging) return;
+        panX = e.clientX - startX;
+        panY = e.clientY - startY;
+        applyTransform();
+      }});
+
+      window.addEventListener("mouseup", () => {{
+        isDragging = false;
+        viewport.classList.remove("dragging");
+      }});
+
+      viewport.addEventListener("wheel", (e) => {{
+        e.preventDefault();
+        const delta = e.deltaY < 0 ? 0.15 : -0.15;
+        setZoom(zoomLevel + delta);
+      }}, {{ passive: false }});
     }}
 
-    function hideTooltip() {{
-      const tt = document.getElementById("tooltip");
-      tt.style.display = "none";
+    function applyTransform() {{
+      const stage = document.getElementById("diagram-stage");
+      if (stage) {{
+        stage.style.transform = `translate(${{panX}}px, ${{panY}}px) scale(${{zoomLevel}})`;
+      }}
+      const badge = document.getElementById("zoom-level-badge");
+      if (badge) {{
+        badge.textContent = Math.round(zoomLevel * 100) + "%";
+      }}
+    }}
+
+    function setZoom(val) {{
+      zoomLevel = Math.max(0.2, Math.min(val, 5.0));
+      applyTransform();
+    }}
+
+    function zoomIn() {{
+      setZoom(zoomLevel + 0.25);
+    }}
+
+    function zoomOut() {{
+      setZoom(zoomLevel - 0.25);
+    }}
+
+    function resetZoom() {{
+      zoomLevel = 1.0;
+      panX = 0;
+      panY = 0;
+      applyTransform();
+    }}
+
+    function toggleFullscreen() {{
+      const viewport = document.getElementById("diagram-viewport");
+      const exitBtn = document.getElementById("fullscreen-exit-btn");
+      const fsBtn = document.getElementById("fullscreen-btn");
+      if (!viewport) return;
+      isFullscreen = !isFullscreen;
+      if (isFullscreen) {{
+        viewport.classList.add("fullscreen");
+        if (exitBtn) exitBtn.style.display = "inline-flex";
+        if (fsBtn) fsBtn.textContent = "Exit Fullscreen";
+      }} else {{
+        viewport.classList.remove("fullscreen");
+        if (exitBtn) exitBtn.style.display = "none";
+        if (fsBtn) fsBtn.textContent = "Fullscreen";
+      }}
+      resetZoom();
+    }}
+
+    function renderGeneChips() {{
+      const container = document.getElementById("highlight-chips-container");
+      if (!container) return;
+
+      let identifiers = [];
+      if (Array.isArray(analysisData.identifiers)) {{
+        identifiers = analysisData.identifiers;
+      }} else if (pathwaysList.length > 0 && pathwaysList[0].entities && Array.isArray(pathwaysList[0].entities.exp)) {{
+        identifiers = pathwaysList[0].entities.exp;
+      }}
+
+      if (identifiers.length === 0) {{
+        identifiers = ["TP53", "MDM2", "BRCA1", "EGFR", "MYC", "PTEN", "RB1", "CDKN2A", "ATM", "CHEK2"];
+      }}
+
+      const chipsHtml = identifiers.map(id => `
+        <span class="gene-chip ${{activeSelectedGene === id ? 'active' : ''}}" onclick="filterByCandidateEntity('${{id}}')">
+          <span>${{id}}</span>
+        </span>
+      `).join("");
+
+      container.innerHTML = '<span style="font-size: 0.8rem; font-weight: 600; color: var(--text-secondary);">Candidate Entities (Click to filter):</span>' + chipsHtml;
+    }}
+
+    function filterByCandidateEntity(geneName) {{
+      if (activeSelectedGene === geneName) {{
+        clearActiveGeneFilter();
+        return;
+      }}
+
+      activeSelectedGene = geneName;
+      renderGeneChips();
+
+      const banner = document.getElementById("active-gene-banner");
+      const nameElem = document.getElementById("active-gene-name");
+      const countElem = document.getElementById("active-gene-count");
+
+      const matchCount = pathwaysList.filter(p => {{
+        const name = (p.name || "").toLowerCase();
+        const geneLower = geneName.toLowerCase();
+        const inName = name.includes(geneLower);
+        const inExp = p.entities && Array.isArray(p.entities.exp) && p.entities.exp.some(e => String(e).toLowerCase() === geneLower);
+        return inName || inExp;
+      }}).length;
+
+      if (banner && nameElem && countElem) {{
+        nameElem.textContent = geneName;
+        countElem.textContent = matchCount;
+        banner.style.display = "flex";
+      }}
+
+      renderTable();
+      document.getElementById("pathways-table-card").scrollIntoView({{ behavior: "smooth" }});
+    }}
+
+    function clearActiveGeneFilter() {{
+      activeSelectedGene = null;
+      renderGeneChips();
+      const banner = document.getElementById("active-gene-banner");
+      if (banner) banner.style.display = "none";
+      renderTable();
     }}
 
     window.addEventListener("DOMContentLoaded", init);

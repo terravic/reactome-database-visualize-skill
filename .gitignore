@@ -8,17 +8,11 @@ dist/
 .venv/
 venv/
 env/
-.health-venv/
 .python-version
+.pytest_cache/
 
-# --- Jupyter / Colab ---
-.ipynb_checkpoints/
-*.ipynb_checkpoints
-
-# --- Node / A2UI tooling ---
-node_modules/
-npm-debug.log*
-yarn-error.log*
+# --- Runtime license acknowledgements ---
+.licenses/
 
 # --- Secrets / credentials (never commit) ---
 *.env
@@ -27,17 +21,7 @@ yarn-error.log*
 *.pem
 *.key
 
-# --- Terraform ---
-.terraform/
-*.tfstate
-*.tfstate.*
-*.tfvars
-
-# --- Data (keep out of git; use BigQuery / GCS) ---
-*.csv
-*.parquet
-*.avro
-
+# --- Temporary files ---
 tmp/
 
 # --- OS / editor ---
@@ -47,20 +31,8 @@ Thumbs.db
 .vscode/
 *.swp
 
-CLAUDE.md
-.claude/
-
-.refs/
-
-.adk/
-
 # --- Local / Personal Notes ---
 TODO*.md
 *.local.md
-
 notes/
-
-# Per-component build backlogs — dev working docs, deliberately unshared. The committed
-# per-component README carries what a reader needs; BUILD-NOTES carries what is still owed.
-BUILD-NOTES.md
 

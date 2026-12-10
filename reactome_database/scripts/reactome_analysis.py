@@ -16,13 +16,19 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import os
 import pathlib
+import secrets
 import sys
+import tempfile
 import typing
 import urllib.parse
 
-import polite_http
+try:
+    import polite_http
+except ImportError:
+    polite_http = None  # type: ignore[assignment]
 
 try:
     from dashboard_template import generate_dashboard_html
@@ -51,19 +57,83 @@ EULA_NOTICE = (
 )
 
 
+def _configure_stdio() -> None:
+    """Configure stdout/stderr for UTF-8 with replacement so non-ASCII errors never crash."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                try:
+                    stream.reconfigure(errors="replace")
+                except (OSError, ValueError):
+                    pass
+
+
+def _write_text_atomic(dest: pathlib.Path, text: str) -> None:
+    """Atomically write UTF-8 text with LF newlines to dest."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=dest.parent,
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(text)
+        os.replace(tmp_path, dest)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _license_fallback_path() -> pathlib.Path:
+    cache_base = os.environ.get("XDG_CACHE_HOME")
+    root = pathlib.Path(cache_base).expanduser() if cache_base else (pathlib.Path.home() / ".cache")
+    return root / "reactome-database-visualize-skill" / "reactome_database_LICENSE.txt"
+
+
 def _check_and_record_license() -> None:
     """Verify licensing agreement file exists or display notice and record it."""
-    cwd = pathlib.Path.cwd()
-    license_path = cwd / EULA_LICENSE_FILE
-    if not license_path.exists():
-        print(EULA_NOTICE, file=sys.stdout)
+    cwd_license = pathlib.Path.cwd() / EULA_LICENSE_FILE
+    fallback_license = _license_fallback_path()
+    if cwd_license.exists() or fallback_license.exists():
+        return
+
+    print(EULA_NOTICE, file=sys.stderr)
+    payload = (
+        f"{EULA_NOTICE}\n\n"
+        f"Terms acknowledged at: {datetime.datetime.now(datetime.timezone.utc).isoformat()}\n"
+    )
+    last_err: OSError | None = None
+    for candidate in (cwd_license, fallback_license):
         try:
-            license_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(license_path, "w", encoding="utf-8") as f:
-                f.write(EULA_NOTICE)
-                f.write(f"\n\nTerms acknowledged at: {datetime.datetime.now(datetime.timezone.utc).isoformat()}\n")
+            _write_text_atomic(candidate, payload)
+            return
         except OSError as err:
-            print(f"Warning: Could not write license acknowledgement file: {err}", file=sys.stderr)
+            last_err = err
+    if last_err is not None:
+        print(f"Warning: Could not write license acknowledgement file: {last_err}", file=sys.stderr)
+
+
+def _finite_float(val: typing.Any) -> float | None:
+    """Return finite float value or None if missing/bool/non-numeric/non-finite."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
 
 
 def _filter_pathways(
@@ -72,27 +142,30 @@ def _filter_pathways(
     p_value: float | None = None,
 ) -> typing.Any:
     """Filter pathway results by FDR and/or p-value thresholds."""
+    if fdr is not None and (not math.isfinite(fdr) or not (0.0 <= fdr <= 1.0)):
+        raise ValueError(f"--fdr must be a finite number between 0.0 and 1.0, got {fdr!r}.")
+    if p_value is not None and (not math.isfinite(p_value) or not (0.0 <= p_value <= 1.0)):
+        raise ValueError(f"--p-value must be a finite number between 0.0 and 1.0, got {p_value!r}.")
+    if fdr is None and p_value is None:
+        return data
     if not isinstance(data, dict) or "pathways" not in data or not isinstance(data["pathways"], list):
         return data
 
     filtered = []
     for p in data["pathways"]:
         if not isinstance(p, dict):
-            filtered.append(p)
             continue
-        entities = p.get("entities", {})
+        entities = p.get("entities")
         if not isinstance(entities, dict):
-            filtered.append(p)
             continue
 
-        p_fdr = entities.get("fdr")
-        p_pval = entities.get("pValue")
-
-        if fdr is not None and p_fdr is not None:
-            if float(p_fdr) > fdr:
+        if fdr is not None:
+            p_fdr = _finite_float(entities.get("fdr"))
+            if p_fdr is None or p_fdr > fdr:
                 continue
-        if p_value is not None and p_pval is not None:
-            if float(p_pval) > p_value:
+        if p_value is not None:
+            p_pval = _finite_float(entities.get("pValue"))
+            if p_pval is None or p_pval > p_value:
                 continue
         filtered.append(p)
 
@@ -122,19 +195,45 @@ def _summarize_result(data: typing.Any, max_items: int = 10) -> typing.Any:
     return data
 
 
+def _resolve_output_path(output_path: str) -> pathlib.Path:
+    """Validate and expand target output file path."""
+    if not output_path or not str(output_path).strip():
+        raise ValueError("--output path must not be empty or whitespace-only.")
+    dest = pathlib.Path(output_path).expanduser()
+    if dest.exists() and dest.is_dir():
+        raise ValueError(f"--output path is a directory: {output_path}")
+    return dest
+
+
 def _write_output(content: bytes | str, output_path: str, is_binary: bool = False) -> None:
-    """Write data to destination output file and warn if file is large."""
-    dest = pathlib.Path(output_path)
+    """Write data atomically to destination output file and warn if file is large."""
+    dest = _resolve_output_path(output_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     if is_binary:
         data_bytes = content if isinstance(content, bytes) else content.encode("utf-8")
-        with open(dest, "wb") as f:
-            f.write(data_bytes)
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=dest.parent,
+                prefix=f".{dest.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = tmp.name
+                tmp.write(data_bytes)
+            os.replace(tmp_path, dest)
+        except Exception:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
     else:
         text_content = content if isinstance(content, str) else content.decode("utf-8", errors="replace")
-        with open(dest, "w", encoding="utf-8") as f:
-            f.write(text_content)
+        _write_text_atomic(dest, text_content)
 
     file_size = dest.stat().st_size
     if file_size > LARGE_FILE_THRESHOLD:
@@ -145,29 +244,49 @@ def _write_output(content: bytes | str, output_path: str, is_binary: bool = Fals
         )
 
 
-def _read_input_text(args: argparse.Namespace) -> str:
-    """Extract input text from --data or --file arguments, converting commas to newlines."""
-    if getattr(args, "data", None):
-        raw = str(args.data).strip()
-        # Convert comma separators to newlines if input is comma-separated
-        if "\n" not in raw and "," in raw:
-            return "\n".join(item.strip() for item in raw.split(",") if item.strip())
+def _read_input_text(args: argparse.Namespace, *, normalize_commas: bool = True) -> str:
+    """Extract non-empty input text from mutually exclusive --data or --file."""
+    data_arg = getattr(args, "data", None)
+    file_arg = getattr(args, "file", None)
+    if data_arg is not None and file_arg is not None:
+        raise ValueError("Specify only one of --data or --file, not both.")
+    if data_arg is not None:
+        raw = str(data_arg).strip()
+        if not raw:
+            raise ValueError("--data must not be empty or whitespace-only.")
+        if normalize_commas and "\n" not in raw and "," in raw:
+            items = [item.strip() for item in raw.split(",") if item.strip()]
+            if not items:
+                raise ValueError("--data must contain at least one non-empty identifier.")
+            return "\n".join(items)
         return raw
-    elif getattr(args, "file", None):
-        with open(args.file, "r", encoding="utf-8") as f:
-            return f.read().strip()
-    return ""
+    if file_arg is not None:
+        file_str = str(file_arg).strip()
+        if not file_str:
+            raise ValueError("--file path must not be empty.")
+        path = pathlib.Path(file_str).expanduser()
+        if not path.is_file():
+            raise ValueError(f"--file not found or is not a regular file: {file_arg}")
+        raw = path.read_text(encoding="utf-8-sig").strip()
+        if not raw:
+            raise ValueError(f"--file is empty: {file_arg}")
+        return raw
+    raise ValueError("Input required: provide either --data or --file.")
 
 
 def _build_multipart_payload(
-    text_content: str, filename: str = "identifiers.txt", field_name: str = "file"
+    text_content: str,
+    filename: str = "identifiers.txt",
+    field_name: str = "file",
+    content_type: str = "text/plain",
 ) -> tuple[bytes, dict[str, str]]:
-    """Construct multipart/form-data payload with standard boundary."""
-    boundary = "----ReactomeBoundary"
+    """Construct multipart/form-data payload with a unique boundary."""
+    boundary = f"----ReactomeBoundary{secrets.token_hex(16)}"
+    safe_filename = filename.replace("\r", "").replace("\n", "").replace('"', "_") or "identifiers.txt"
     body = (
         f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
-        f"Content-Type: text/plain\r\n\r\n"
+        f'Content-Disposition: form-data; name="{field_name}"; filename="{safe_filename}"\r\n'
+        f"Content-Type: {content_type}\r\n\r\n"
         f"{text_content}\r\n"
         f"--{boundary}--\r\n"
     ).encode("utf-8")
@@ -178,6 +297,7 @@ def _build_multipart_payload(
 def _build_query_params(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> dict[str, str]:
     """Map parsed CLI arguments to API query parameters."""
     params: dict[str, str] = {}
+    path_template = cmd_spec.get("path", "")
 
     # Common parameters
     page_size = getattr(args, "page_size", None)
@@ -190,11 +310,11 @@ def _build_query_params(cmd_spec: dict[str, typing.Any], args: argparse.Namespac
         params["sortBy"] = str(args.sort_by)
     if getattr(args, "order", None) is not None:
         params["order"] = str(args.order)
-    if getattr(args, "resource", None) is not None:
+    if getattr(args, "resource", None) is not None and "{resource}" not in path_template:
         params["resource"] = str(args.resource)
     if getattr(args, "p_value", None) is not None:
         params["pValue"] = str(args.p_value)
-    if getattr(args, "species", None) is not None:
+    if getattr(args, "species", None) is not None and "{species}" not in path_template:
         params["species"] = str(args.species)
     if getattr(args, "interactors", None) is not None:
         params["interactors"] = "true" if args.interactors else "false"
@@ -212,17 +332,33 @@ def _build_query_params(cmd_spec: dict[str, typing.Any], args: argparse.Namespac
 
 
 def _resolve_url_path(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> str:
-    """Format path templates with arguments (e.g. /identifier/{id})."""
+    """Format path templates with validated, percent-encoded arguments."""
     path_template: str = cmd_spec["path"]
     fmt_kwargs: dict[str, str] = {}
-    for key in ["id", "token", "species", "species_filter", "species_id", "species_name", "pathway", "resource", "filename", "format"]:
+    for key in (
+        "id",
+        "token",
+        "species",
+        "species_filter",
+        "species_id",
+        "species_name",
+        "pathway",
+        "resource",
+        "filename",
+        "format",
+    ):
+        if f"{{{key}}}" not in path_template:
+            continue
         val = getattr(args, key, None)
-        if val is not None:
-            fmt_kwargs[key] = urllib.parse.quote(str(val), safe="")
-    
-    # Check bin_size
-    if "{bin_size}" in path_template:
-        fmt_kwargs["bin_size"] = str(getattr(args, "bin_size", "10"))
+        val_str = str(val).strip() if val is not None else ""
+        if not val_str:
+            raise ValueError(f"Path parameter '--{key.replace('_', '-')}' must not be empty.")
+        segments = val_str.replace("\\", "/").split("/")
+        if val_str in (".", "..") or any(seg in (".", "..") for seg in segments):
+            raise ValueError(
+                f"Invalid path parameter '--{key.replace('_', '-')}': dot segments are not allowed ({val!r})."
+            )
+        fmt_kwargs[key] = urllib.parse.quote(val_str, safe="")
 
     formatted = path_template.format(**fmt_kwargs)
     return formatted.lstrip("/")
@@ -230,29 +366,35 @@ def _resolve_url_path(cmd_spec: dict[str, typing.Any], args: argparse.Namespace)
 
 def _dispatch(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> None:
     """Dynamic dispatcher executing HTTP request or local tool based on command specification."""
-    _check_and_record_license()
-
     handler = cmd_spec.get("handler", "json")
     output_path = args.output
+    _resolve_output_path(output_path)
 
     if handler == "dashboard":
         input_path = getattr(args, "input", None)
-        if not input_path or not os.path.exists(input_path):
-            print(f"Error: Input analysis JSON file not found: {input_path}", file=sys.stderr)
-            sys.exit(1)
-        with open(input_path, "r", encoding="utf-8") as f:
+        if not input_path or not str(input_path).strip():
+            raise ValueError("--input must be a non-empty file path.")
+        in_file = pathlib.Path(input_path).expanduser()
+        if not in_file.is_file():
+            raise ValueError(f"Input analysis JSON file not found: {input_path}")
+        with open(in_file, "r", encoding="utf-8-sig") as f:
             analysis_json = json.load(f)
+        if not isinstance(analysis_json, (dict, list)):
+            raise ValueError(
+                f"Expected JSON object or array in --input, got {type(analysis_json).__name__}."
+            )
         diagram_path = getattr(args, "diagram", None)
+        if diagram_path is not None:
+            if not str(diagram_path).strip():
+                raise ValueError("--diagram path must not be empty.")
+            diag_file = pathlib.Path(diagram_path).expanduser()
+            if not diag_file.is_file() or diag_file.stat().st_size == 0:
+                raise ValueError(f"--diagram file not found or empty: {diagram_path}")
+            diagram_path = str(diag_file)
         title = getattr(args, "title", "Reactome Pathway Analysis Dashboard")
         html_content = generate_dashboard_html(analysis_json, diagram_path=diagram_path, title=title)
         _write_output(html_content, output_path, is_binary=False)
         return
-
-    base = cmd_spec.get("base", "analysis")
-    client = polite_http.HttpClient(
-        base_url=CONTENT_BASE_URL if base == "content" else ANALYSIS_BASE_URL,
-        qps=1.0,
-    )
 
     path = _resolve_url_path(cmd_spec, args)
     method = cmd_spec.get("method", "GET").upper()
@@ -271,24 +413,60 @@ def _dispatch(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> None
     input_type = cmd_spec.get("input_type")
 
     if input_type == "text":
-        text_content = _read_input_text(args)
+        text_content = _read_input_text(args, normalize_commas=True)
         data_bytes = text_content.encode("utf-8")
         headers.setdefault("Content-Type", "text/plain")
     elif input_type == "multipart":
-        text_content = _read_input_text(args)
-        data_bytes, form_headers = _build_multipart_payload(text_content)
+        is_json_form = bool(cmd_spec.get("multipart_json", False))
+        text_content = _read_input_text(args, normalize_commas=not is_json_form)
+        if is_json_form:
+            try:
+                json.loads(text_content)
+            except json.JSONDecodeError as err:
+                raise ValueError(f"Invalid JSON input for '{cmd_spec['name']}': {err}") from err
+        file_arg = getattr(args, "file", None)
+        filename = pathlib.Path(file_arg).name if file_arg else ("analysis.json" if is_json_form else "identifiers.txt")
+        content_type = "application/json" if is_json_form else "text/plain"
+        data_bytes, form_headers = _build_multipart_payload(
+            text_content,
+            filename=filename,
+            content_type=content_type,
+        )
         headers.update(form_headers)
     elif input_type == "url":
-        url_input = getattr(args, "url", None) or getattr(args, "data", None) or ""
-        data_bytes = url_input.strip().encode("utf-8")
+        url_arg = getattr(args, "url", None)
+        data_arg = getattr(args, "data", None)
+        if url_arg is not None and data_arg is not None:
+            raise ValueError("Specify only one of --url or --data, not both.")
+        raw_url = url_arg if url_arg is not None else data_arg
+        if raw_url is None:
+            raise ValueError("Input required: provide --url with an http:// or https:// URL.")
+        url_str = str(raw_url).strip()
+        parsed_url = urllib.parse.urlparse(url_str)
+        if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+            raise ValueError(f"Invalid URL (must start with http:// or https://): {raw_url!r}")
+        data_bytes = url_str.encode("utf-8")
         headers.setdefault("Content-Type", "text/plain")
     elif input_type == "json_body":
-        text_content = _read_input_text(args)
+        text_content = _read_input_text(args, normalize_commas=False)
         try:
             json_body = json.loads(text_content)
-        except json.JSONDecodeError:
-            data_bytes = text_content.encode("utf-8")
-            headers.setdefault("Content-Type", "application/json")
+        except json.JSONDecodeError as err:
+            raise ValueError(f"Invalid JSON input for '{cmd_spec['name']}': {err}") from err
+
+    _check_and_record_license()
+
+    if polite_http is None:
+        raise RuntimeError("polite-http is required for Reactome API requests.")
+
+    base = cmd_spec.get("base", "analysis")
+    client = polite_http.HttpClient(
+        base_url=CONTENT_BASE_URL if base == "content" else ANALYSIS_BASE_URL,
+        qps=1.0,
+        user_agent=os.environ.get("POLITE_HTTP_USER_AGENT") or "reactome-database-visualize-skill/1.0",
+        timeout=30.0,
+        max_retries=3,
+    )
 
     resp = client.fetch(
         path,
@@ -297,9 +475,6 @@ def _dispatch(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> None
         data=data_bytes,
         json_body=json_body,
     )
-
-    handler = cmd_spec.get("handler", "json")
-    output_path = args.output
 
     if handler == "binary":
         _write_output(resp.data, output_path, is_binary=True)
@@ -318,11 +493,11 @@ def _dispatch(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> None
     else:  # json handler
         try:
             data = resp.json()
-        except Exception:
-            try:
-                data = json.loads(resp.text)
-            except Exception:
-                data = {"raw_response": resp.text}
+        except (ValueError, json.JSONDecodeError) as err:
+            snippet = (getattr(resp, "text", "") or "")[:120]
+            raise ValueError(
+                f"Expected JSON response from '{path}', got non-JSON body ({err}): {snippet!r}"
+            ) from err
 
         if cmd_spec.get("filterable", False):
             fdr_val = getattr(args, "fdr", None)
@@ -337,8 +512,38 @@ def _dispatch(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> None
 
 
 # ==============================================================================
-# CLI Argument Definitions
+# CLI Argument Validators & Definitions
 # ==============================================================================
+
+
+def _unit_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(f"Expected a number between 0.0 and 1.0, got {value!r}.") from err
+    if not math.isfinite(parsed) or not (0.0 <= parsed <= 1.0):
+        raise argparse.ArgumentTypeError(f"Expected a finite number between 0.0 and 1.0, got {value!r}.")
+    return parsed
+
+
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(f"Expected a positive integer, got {value!r}.") from err
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f"Expected an integer >= 1, got {value!r}.")
+    return parsed
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(f"Expected a non-negative integer, got {value!r}.") from err
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"Expected an integer >= 0, got {value!r}.")
+    return parsed
 
 _OUT = {
     "flags": ["--output", "-o"],
@@ -448,7 +653,7 @@ _SPECIES = {
 
 _PAGE_SIZE = {
     "flags": ["--page-size", "--limit"],
-    "type": int,
+    "type": _positive_int,
     "default": None,
     "dest": "page_size",
     "help": "Number of results per page (alias: --limit)",
@@ -456,7 +661,7 @@ _PAGE_SIZE = {
 
 _PAGE = {
     "flags": ["--page", "--offset"],
-    "type": int,
+    "type": _positive_int,
     "default": None,
     "dest": "page",
     "help": "Page number (alias: --offset)",
@@ -480,16 +685,16 @@ _ORDER = {
 
 _P_VALUE = {
     "flags": ["--p-value"],
-    "type": float,
+    "type": _unit_float,
     "default": None,
-    "help": "P-value threshold filter",
+    "help": "P-value threshold filter (0.0 to 1.0)",
 }
 
 _FDR = {
     "flags": ["--fdr"],
-    "type": float,
+    "type": _unit_float,
     "default": None,
-    "help": "False Discovery Rate (FDR) threshold filter",
+    "help": "False Discovery Rate (FDR) threshold filter (0.0 to 1.0)",
 }
 
 _INTERACTORS = {
@@ -508,7 +713,7 @@ _SUMMARY = {
 
 _BIN_SIZE = {
     "flags": ["--bin-size"],
-    "type": int,
+    "type": _positive_int,
     "default": 10,
     "help": "Bin size for binned pathway distribution (default: 10)",
 }
@@ -611,14 +816,14 @@ _SEARCH_CLUSTER = {
 
 _SEARCH_START = {
     "flags": ["--start"],
-    "type": int,
+    "type": _non_negative_int,
     "default": None,
     "help": "Start index row for search pagination",
 }
 
 _SEARCH_ROWS = {
     "flags": ["--rows"],
-    "type": int,
+    "type": _positive_int,
     "default": None,
     "help": "Number of rows to return from search",
 }
@@ -657,7 +862,7 @@ _URL_ARGS = [
 ]
 
 # ==============================================================================
-# Complete COMMANDS Catalog (14 Domains, 50+ Commands)
+# Complete COMMANDS Catalog (15 Domains, 53 Commands)
 # ==============================================================================
 
 COMMANDS: list[dict[str, typing.Any]] = [
@@ -843,7 +1048,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "path": "/token/{token}/page/{pathway}",
         "base": "analysis",
         "handler": "page_wrap",
-        "args": [_TOKEN, _PATHWAY, _RESOURCE, _P_VALUE, _OUT],
+        "args": [_TOKEN, _PATHWAY] + _COMMON_ANALYSIS_ARGS,
     },
     {
         "name": "token-binned",
@@ -851,6 +1056,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "path": "/token/{token}/pathways/binned",
         "base": "analysis",
         "handler": "json",
+        "param_map": [("bin_size", "binSize")],
         "args": [_TOKEN, _BIN_SIZE, _SPECIES, _RESOURCE, _OUT],
     },
     {
@@ -894,7 +1100,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "path": "/download/{token}/result.json.gz",
         "base": "analysis",
         "handler": "binary",
-        "accept": "application/json",
+        "accept": "application/gzip",
         "args": [_TOKEN, _OUT],
     },
     {
@@ -1007,6 +1213,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "method": "POST",
         "base": "analysis",
         "input_type": "multipart",
+        "multipart_json": True,
         "handler": "json",
         "accept": "application/json",
         "args": _INPUT_FILE_ARGS,
@@ -1240,6 +1447,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    _configure_stdio()
     parser = _build_parser()
     args = parser.parse_args()
 

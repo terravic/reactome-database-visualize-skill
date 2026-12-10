@@ -7,44 +7,127 @@ statistical charts, sortable data tables, and an interactive pan/zoom pathway di
 from __future__ import annotations
 
 import base64
+import html
 import json
-import os
 import pathlib
+import re
 import typing
+import xml.etree.ElementTree as ET
+
+_DANGEROUS_SVG_TAGS = frozenset({"script", "foreignobject", "iframe", "object", "embed"})
+_URI_ATTRS = frozenset({"href", "src", "action", "formaction"})
+_UNSAFE_URI_RE = re.compile(r"^\s*(?:javascript|vbscript|data\s*:\s*text/html)\s*:", re.IGNORECASE)
+_UNSAFE_STYLE_RE = re.compile(r"(?:javascript\s*:|expression\s*\()", re.IGNORECASE)
+_XML_PROLOG_RE = re.compile(r"(?:<\?xml[^>]*\?>|<!DOCTYPE[^>]*>|<!--.*?-->)", re.IGNORECASE | re.DOTALL)
+_ENTITY_DECL_RE = re.compile(r"<!ENTITY\b", re.IGNORECASE)
+
+
+def _local_name(name: str) -> str:
+    return name.rsplit("}", 1)[-1].lower()
+
+
+def _sanitize_svg(svg_text: str) -> bytes:
+    """Validate and sanitize SVG XML so it is safe to embed."""
+    if not svg_text.strip():
+        raise ValueError("--diagram SVG file is empty.")
+    if _ENTITY_DECL_RE.search(svg_text):
+        raise ValueError("--diagram SVG must not contain XML entity declarations.")
+
+    cleaned = _XML_PROLOG_RE.sub("", svg_text).strip()
+    if not cleaned:
+        raise ValueError("--diagram SVG file contains no root SVG element.")
+
+    try:
+        root = ET.fromstring(cleaned)
+    except ET.ParseError as err:
+        raise ValueError(f"--diagram SVG is not well-formed XML: {err}") from err
+
+    if _local_name(root.tag) != "svg":
+        raise ValueError(f"--diagram SVG root element must be <svg>, got <{root.tag}>.")
+
+    ET.register_namespace("", "http://www.w3.org/2000/svg")
+    ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+
+    if "}" in root.tag:
+        ns_prefix = root.tag.rsplit("}", 1)[0]
+        root.tag = f"{ns_prefix}}}svg"
+    else:
+        root.tag = "svg"
+        root.attrib.setdefault("xmlns", "http://www.w3.org/2000/svg")
+
+    stack = [root]
+    while stack:
+        elem = stack.pop()
+        for attr in list(elem.attrib):
+            attr_local = _local_name(attr)
+            attr_val = elem.attrib[attr]
+            if attr_local.startswith("on"):
+                del elem.attrib[attr]
+            elif attr_local in _URI_ATTRS and _UNSAFE_URI_RE.match(re.sub(r"[\x00-\x20]+", "", attr_val)):
+                del elem.attrib[attr]
+            elif attr_local == "style" and _UNSAFE_STYLE_RE.search(attr_val):
+                del elem.attrib[attr]
+
+        for child in list(elem):
+            if _local_name(child.tag) in _DANGEROUS_SVG_TAGS:
+                elem.remove(child)
+            else:
+                stack.append(child)
+
+    return ET.tostring(root, encoding="utf-8", xml_declaration=False)
 
 
 def generate_dashboard_html(
-    data: dict[str, typing.Any],
+    data: dict[str, typing.Any] | list[typing.Any],
     diagram_path: str | None = None,
     title: str = "Reactome Pathway Analysis Dashboard",
 ) -> str:
     """Generate self-contained HTML dashboard string from analysis data."""
-    raw_svg = ""
+    if not isinstance(data, (dict, list)):
+        raise ValueError(f"Expected analysis data to be a JSON object or array, got {type(data).__name__}.")
+
     diagram_b64 = ""
     diagram_mime = "image/png"
 
-    if diagram_path and os.path.exists(diagram_path):
-        if diagram_path.lower().endswith(".svg"):
-            with open(diagram_path, "r", encoding="utf-8", errors="ignore") as f:
-                content = f.read().strip()
-                if "<svg" in content:
-                    raw_svg = content[content.find("<svg"):]
+    if diagram_path is not None:
+        if not isinstance(diagram_path, str) or not diagram_path.strip():
+            raise ValueError("--diagram path must not be empty.")
+        diag_file = pathlib.Path(diagram_path).expanduser()
+        if not diag_file.is_file():
+            raise ValueError(f"--diagram file not found: {diagram_path}")
+        raw_bytes = diag_file.read_bytes()
+        if not raw_bytes:
+            raise ValueError(f"--diagram file is empty: {diagram_path}")
+
+        suffix = diag_file.suffix.lower()
+        if suffix == ".svg":
+            try:
+                svg_text = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError as err:
+                raise ValueError(f"--diagram SVG file is not valid UTF-8: {err}") from err
+            sanitized_svg = _sanitize_svg(svg_text)
+            diagram_b64 = base64.b64encode(sanitized_svg).decode("ascii")
+            diagram_mime = "image/svg+xml"
         else:
-            with open(diagram_path, "rb") as img_file:
-                raw_bytes = img_file.read()
-                diagram_b64 = base64.b64encode(raw_bytes).decode("ascii")
-            if diagram_path.lower().endswith(".jpg") or diagram_path.lower().endswith(".jpeg"):
+            diagram_b64 = base64.b64encode(raw_bytes).decode("ascii")
+            if suffix in (".jpg", ".jpeg"):
                 diagram_mime = "image/jpeg"
-            elif diagram_path.lower().endswith(".gif"):
+            elif suffix == ".gif":
                 diagram_mime = "image/gif"
             else:
                 diagram_mime = "image/png"
 
-    json_str = json.dumps(data, indent=2)
+    safe_title = html.escape(title, quote=True)
+    json_str = (
+        json.dumps(data, indent=2)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
-    if raw_svg:
-        diagram_element = f'<div id="diagram-view" class="diagram-vector-container" style="width: 100%; max-width: 100%; height: auto;">{raw_svg}</div>'
-    elif diagram_b64:
+    if diagram_b64:
         diagram_element = f'<img id="diagram-view" class="diagram-img" src="data:{diagram_mime};base64,{diagram_b64}" alt="Pathway Diagram" />'
     else:
         diagram_element = '<div style="color: var(--text-muted); font-size: 0.95rem; padding: 3rem;">No diagram image was attached during export. Use <code>diagram --id &lt;ST_ID&gt; --highlight &lt;GENE&gt;</code> to render diagram assets.</div>'
@@ -54,7 +137,7 @@ def generate_dashboard_html(
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>{title}</title>
+  <title>{safe_title}</title>
   <style>
     :root {{
       --bg-primary: #f8fafc;
@@ -551,7 +634,7 @@ def generate_dashboard_html(
     <header>
       <div class="header-left">
         <span class="logo-badge">REACTOME</span>
-        <h1>{title}</h1>
+        <h1>{safe_title}</h1>
       </div>
       <div class="header-right">
         <button id="theme-btn" class="theme-toggle" onclick="toggleTheme()" style="display: inline-flex; align-items: center; gap: 0.4rem;">
@@ -697,28 +780,86 @@ def generate_dashboard_html(
     let startY = 0;
     let isFullscreen = false;
 
+    function escapeHtml(val) {{
+      return String(val)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }}
+
+    function finiteNum(val, fallback) {{
+      return (typeof val === "number" && Number.isFinite(val)) ? val : fallback;
+    }}
+
+    function sortByFdrAsc(list) {{
+      return [...list].sort((a, b) => {{
+        const fA = finiteNum(a && a.entities && a.entities.fdr, Number.POSITIVE_INFINITY);
+        const fB = finiteNum(b && b.entities && b.entities.fdr, Number.POSITIVE_INFINITY);
+        if (fA === fB) return 0;
+        return fA - fB;
+      }});
+    }}
+
     function init() {{
       const raw = document.getElementById("reactome-data").textContent;
       try {{
-        analysisData = JSON.parse(raw);
-        if (Array.isArray(analysisData)) {{
-          pathwaysList = analysisData;
-        }} else if (analysisData.pathways && Array.isArray(analysisData.pathways)) {{
-          pathwaysList = analysisData.pathways;
-        }} else if (analysisData.results && Array.isArray(analysisData.results)) {{
-          pathwaysList = analysisData.results;
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {{
+          analysisData = {{}};
+          pathwaysList = parsed.filter(p => p && typeof p === "object");
+        }} else if (parsed && typeof parsed === "object") {{
+          analysisData = parsed;
+          if (Array.isArray(analysisData.pathways)) {{
+            pathwaysList = analysisData.pathways.filter(p => p && typeof p === "object");
+          }} else if (Array.isArray(analysisData.results)) {{
+            pathwaysList = analysisData.results.filter(p => p && typeof p === "object");
+          }} else {{
+            pathwaysList = [];
+          }}
         }} else {{
+          analysisData = {{}};
           pathwaysList = [];
         }}
       }} catch (e) {{
         console.error("Could not parse analysis data", e);
+        analysisData = {{}};
+        pathwaysList = [];
       }}
 
-      const savedTheme = localStorage.getItem("reactome_theme");
-      if (savedTheme) {{
+      let savedTheme = null;
+      try {{
+        savedTheme = localStorage.getItem("reactome_theme");
+      }} catch (_e) {{
+        savedTheme = null;
+      }}
+      if (savedTheme === "dark" || savedTheme === "light") {{
         setTheme(savedTheme);
       }} else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {{
         setTheme("dark");
+      }}
+
+      const barContainer = document.getElementById("bar-chart-container");
+      if (barContainer) {{
+        barContainer.addEventListener("click", (e) => {{
+          const group = e.target && typeof e.target.closest === "function" ? e.target.closest(".bar-group") : null;
+          if (group) {{
+            const name = group.getAttribute("data-pathway-name");
+            if (name !== null) filterByPathwayName(name);
+          }}
+        }});
+      }}
+
+      const chipsContainer = document.getElementById("highlight-chips-container");
+      if (chipsContainer) {{
+        chipsContainer.addEventListener("click", (e) => {{
+          const chip = e.target && typeof e.target.closest === "function" ? e.target.closest(".gene-chip") : null;
+          if (chip) {{
+            const gene = chip.getAttribute("data-gene");
+            if (gene !== null) filterByCandidateEntity(gene);
+          }}
+        }});
       }}
 
       populateSummary();
@@ -744,7 +885,11 @@ def generate_dashboard_html(
 
     function setTheme(theme) {{
       document.documentElement.setAttribute("data-theme", theme);
-      localStorage.setItem("reactome_theme", theme);
+      try {{
+        localStorage.setItem("reactome_theme", theme);
+      }} catch (_e) {{
+        // Storage unavailable (e.g., restricted file:// or sandboxed iframe)
+      }}
       const text = document.getElementById("theme-text");
       const icon = document.getElementById("theme-icon");
       if (theme === "dark") {{
@@ -763,19 +908,19 @@ def generate_dashboard_html(
       document.getElementById("stat-total-pathways").textContent = total;
 
       if (total > 0) {{
-        const top = pathwaysList[0];
+        const top = sortByFdrAsc(pathwaysList)[0];
         document.getElementById("stat-top-pathway").textContent = top.name || top.stId || "-";
-        const topFdr = top.entities && top.entities.fdr !== undefined ? Number(top.entities.fdr).toExponential(3) : "N/A";
-        document.getElementById("stat-top-fdr").textContent = "FDR: " + topFdr;
+        const topFdr = finiteNum(top.entities && top.entities.fdr, null);
+        document.getElementById("stat-top-fdr").textContent = "FDR: " + (topFdr !== null ? topFdr.toExponential(3) : "N/A");
       }}
 
-      const summary = analysisData.summary || {{}};
-      const token = summary.token || "N/A";
+      const summary = (analysisData && typeof analysisData.summary === "object" && analysisData.summary) ? analysisData.summary : {{}};
+      const token = summary.token ? String(summary.token) : "N/A";
       const tokenElem = document.getElementById("stat-token");
       tokenElem.textContent = token.length > 16 ? token.substring(0, 16) + "..." : token;
       tokenElem.title = token;
 
-      const identifiersCount = Array.isArray(analysisData.identifiers) ? analysisData.identifiers.length : total;
+      const identifiersCount = Array.isArray(analysisData.identifiers) ? analysisData.identifiers.length : "N/A";
       document.getElementById("stat-entities").textContent = identifiersCount;
     }}
 
@@ -786,13 +931,13 @@ def generate_dashboard_html(
         return;
       }}
 
-      const top10 = pathwaysList.slice(0, 10);
+      const top10 = sortByFdrAsc(pathwaysList).slice(0, 10);
       const scores = top10.map(p => {{
-        if (p.entities && p.entities.fdr !== undefined && p.entities.fdr !== null) {{
-          const fdrVal = Math.max(Number(p.entities.fdr), 1e-15);
-          return -Math.log10(fdrVal);
+        const fdrVal = finiteNum(p && p.entities && p.entities.fdr, null);
+        if (fdrVal !== null) {{
+          return -Math.log10(Math.max(fdrVal, 1e-15));
         }}
-        return 1.0;
+        return 0.0;
       }});
 
       const maxScore = Math.max(...scores, 1.0);
@@ -815,12 +960,12 @@ def generate_dashboard_html(
         const y = 20 + idx * (barHeight + gap);
         const score = scores[idx];
         const barW = Math.max((score / maxScore) * plotWidth, 6);
-        const rawName = p.name || p.stId || ("Pathway " + (idx + 1));
+        const rawName = String(p.name || p.stId || ("Pathway " + (idx + 1)));
         const cleanName = rawName.length > 28 ? rawName.substring(0, 26) + "..." : rawName;
 
         svg += `
-          <g class="bar-group" style="cursor: pointer;" onclick="filterByPathwayName('${{rawName.replace(/'/g, "\\\\\\'")}}')">
-            <text x="${{leftMargin - 10}}" y="${{y + 13}}" text-anchor="end" fill="${{textFill}}" font-size="11px">${{cleanName}}</text>
+          <g class="bar-group" style="cursor: pointer;" data-pathway-name="${{escapeHtml(rawName)}}">
+            <text x="${{leftMargin - 10}}" y="${{y + 13}}" text-anchor="end" fill="${{textFill}}" font-size="11px">${{escapeHtml(cleanName)}}</text>
             <rect x="${{leftMargin}}" y="${{y}}" width="${{barW}}" height="${{barHeight}}" rx="4" fill="${{barFill}}" opacity="0.9"></rect>
             <text x="${{leftMargin + barW + 8}}" y="${{y + 13}}" fill="${{scoreFill}}" font-size="11px" font-weight="600">${{score.toFixed(1)}}</text>
           </g>
@@ -833,9 +978,12 @@ def generate_dashboard_html(
 
     function renderDistributionPanel() {{
       const container = document.getElementById("distribution-chart-container");
-      const summary = analysisData.summary || {{}};
+      const summary = (analysisData && typeof analysisData.summary === "object" && analysisData.summary) ? analysisData.summary : {{}};
       const total = pathwaysList.length;
-      const sigCount = pathwaysList.filter(p => p.entities && Number(p.entities.fdr) <= 0.05).length;
+      const sigCount = pathwaysList.filter(p => {{
+        const fdr = finiteNum(p && p.entities && p.entities.fdr, null);
+        return fdr !== null && fdr <= 0.05;
+      }}).length;
       const sigPercent = total > 0 ? Math.round((sigCount / total) * 100) : 0;
 
       const isDark = document.documentElement.getAttribute("data-theme") === "dark";
@@ -861,7 +1009,7 @@ def generate_dashboard_html(
           <div style="display: flex; flex-direction: column; gap: 0.4rem; font-size: 0.85rem;">
             <div><span style="font-weight: 600; color: ${{textPrimary}};">${{sigCount}}</span> <span style="color: ${{textSecondary}};">Significant Pathways</span></div>
             <div><span style="font-weight: 600; color: ${{textPrimary}};">${{total - sigCount}}</span> <span style="color: ${{textSecondary}};">Sub-threshold Pathways</span></div>
-            <div><span style="font-weight: 600; color: ${{textPrimary}};">${{summary.type || "OVERREPRESENTATION"}}</span></div>
+            <div><span style="font-weight: 600; color: ${{textPrimary}};">${{escapeHtml(summary.type || "OVERREPRESENTATION")}}</span></div>
           </div>
         </div>
         <div style="display: flex; flex-direction: column; gap: 0.4rem; width: 100%; font-size: 0.85rem; border-top: 1px solid var(--border-color-subtle); padding-top: 0.75rem;">
@@ -890,20 +1038,26 @@ def generate_dashboard_html(
       const fdrMax = fdrSelect ? parseFloat(fdrSelect.value || "1.0") : 1.0;
 
       const filtered = pathwaysList.filter(p => {{
-        const name = (p.name || "").toLowerCase();
-        const stId = (p.stId || "").toLowerCase();
-        const fdr = p.entities && p.entities.fdr !== undefined ? Number(p.entities.fdr) : 1.0;
+        const name = String(p.name || "").toLowerCase();
+        const stId = String(p.stId || "").toLowerCase();
+        const fdr = finiteNum(p && p.entities && p.entities.fdr, null);
+        const fdrPass = fdrMax >= 1.0 ? true : (fdr !== null && fdr <= fdrMax);
 
         let geneMatch = true;
         if (activeSelectedGene) {{
           const geneLower = activeSelectedGene.toLowerCase();
           const inName = name.includes(geneLower);
-          const inExp = p.entities && Array.isArray(p.entities.exp) && p.entities.exp.some(e => String(e).toLowerCase() === geneLower);
+          const inExp = p.entities && Array.isArray(p.entities.exp) && p.entities.exp.some(e => typeof e === "string" && e.toLowerCase() === geneLower);
           geneMatch = inName || inExp;
         }}
 
-        return (name.includes(searchVal) || stId.includes(searchVal)) && fdr <= fdrMax && geneMatch;
+        return (name.includes(searchVal) || stId.includes(searchVal)) && fdrPass && geneMatch;
       }});
+
+      if (activeSelectedGene) {{
+        const countElem = document.getElementById("active-gene-count");
+        if (countElem) countElem.textContent = filtered.length;
+      }}
 
       if (filtered.length === 0) {{
         tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: var(--text-muted); padding: 2rem;">No matching pathways found for current filters.</td></tr>';
@@ -911,13 +1065,23 @@ def generate_dashboard_html(
       }}
 
       tbody.innerHTML = filtered.map(p => {{
-        const stId = p.stId || "-";
-        const name = p.name || "-";
-        const found = p.entities && p.entities.found !== undefined ? p.entities.found : "-";
-        const total = p.entities && p.entities.total !== undefined ? p.entities.total : "-";
-        const ratio = p.entities && p.entities.ratio !== undefined ? Number(p.entities.ratio).toFixed(4) : "-";
-        const pval = p.entities && p.entities.pValue !== undefined ? Number(p.entities.pValue).toExponential(3) : "-";
-        const fdr = p.entities && p.entities.fdr !== undefined ? Number(p.entities.fdr).toExponential(3) : "-";
+        const rawStId = p.stId ? String(p.stId) : "";
+        const stId = escapeHtml(rawStId || "-");
+        const name = escapeHtml(p.name || "-");
+        const foundNum = finiteNum(p.entities && p.entities.found, null);
+        const totalNum = finiteNum(p.entities && p.entities.total, null);
+        const ratioNum = finiteNum(p.entities && p.entities.ratio, null);
+        const pvalNum = finiteNum(p.entities && p.entities.pValue, null);
+        const fdrNum = finiteNum(p.entities && p.entities.fdr, null);
+
+        const found = foundNum !== null ? escapeHtml(foundNum) : "-";
+        const total = totalNum !== null ? escapeHtml(totalNum) : "-";
+        const ratio = ratioNum !== null ? escapeHtml(ratioNum.toFixed(4)) : "-";
+        const pval = pvalNum !== null ? escapeHtml(pvalNum.toExponential(3)) : "-";
+        const fdr = fdrNum !== null ? escapeHtml(fdrNum.toExponential(3)) : "-";
+        const detailLink = rawStId
+          ? `<a href="https://reactome.org/content/detail/${{escapeHtml(encodeURIComponent(rawStId))}}" target="_blank" rel="noopener noreferrer" class="btn" style="text-decoration: none; padding: 0.25rem 0.5rem;">Open</a>`
+          : '<span style="color: var(--text-muted);">-</span>';
 
         return `
           <tr>
@@ -927,11 +1091,7 @@ def generate_dashboard_html(
             <td>${{ratio}}</td>
             <td>${{pval}}</td>
             <td><span class="badge badge-fdr">${{fdr}}</span></td>
-            <td>
-              <a href="https://reactome.org/content/detail/${{stId}}" target="_blank" rel="noopener noreferrer" class="btn" style="text-decoration: none; padding: 0.25rem 0.5rem;">
-                Open
-              </a>
-            </td>
+            <td>${{detailLink}}</td>
           </tr>
         `;
       }}).join("");
@@ -960,16 +1120,17 @@ def generate_dashboard_html(
 
       pathwaysList.sort((a, b) => {{
         let vA, vB;
-        if (colIdx === 0) {{ vA = a.stId || ""; vB = b.stId || ""; }}
-        else if (colIdx === 1) {{ vA = a.name || ""; vB = b.name || ""; }}
-        else if (colIdx === 2) {{ vA = (a.entities && a.entities.found) || 0; vB = (b.entities && b.entities.found) || 0; }}
-        else if (colIdx === 3) {{ vA = (a.entities && a.entities.ratio) || 0; vB = (b.entities && b.entities.ratio) || 0; }}
-        else if (colIdx === 4) {{ vA = (a.entities && a.entities.pValue) || 1; vB = (b.entities && b.entities.pValue) || 1; }}
-        else if (colIdx === 5) {{ vA = (a.entities && a.entities.fdr) || 1; vB = (b.entities && b.entities.fdr) || 1; }}
+        if (colIdx === 0) {{ vA = String(a.stId || ""); vB = String(b.stId || ""); }}
+        else if (colIdx === 1) {{ vA = String(a.name || ""); vB = String(b.name || ""); }}
+        else if (colIdx === 2) {{ vA = finiteNum(a.entities && a.entities.found, Number.NEGATIVE_INFINITY); vB = finiteNum(b.entities && b.entities.found, Number.NEGATIVE_INFINITY); }}
+        else if (colIdx === 3) {{ vA = finiteNum(a.entities && a.entities.ratio, Number.NEGATIVE_INFINITY); vB = finiteNum(b.entities && b.entities.ratio, Number.NEGATIVE_INFINITY); }}
+        else if (colIdx === 4) {{ vA = finiteNum(a.entities && a.entities.pValue, Number.POSITIVE_INFINITY); vB = finiteNum(b.entities && b.entities.pValue, Number.POSITIVE_INFINITY); }}
+        else if (colIdx === 5) {{ vA = finiteNum(a.entities && a.entities.fdr, Number.POSITIVE_INFINITY); vB = finiteNum(b.entities && b.entities.fdr, Number.POSITIVE_INFINITY); }}
 
         if (typeof vA === "string") {{
           return sortAsc ? vA.localeCompare(vB) : vB.localeCompare(vA);
         }}
+        if (vA === vB) return 0;
         return sortAsc ? (vA - vB) : (vB - vA);
       }});
 
@@ -1064,20 +1225,37 @@ def generate_dashboard_html(
       const container = document.getElementById("highlight-chips-container");
       if (!container) return;
 
-      let identifiers = [];
+      const seen = new Set();
+      const identifiers = [];
+      const addId = (val) => {{
+        if (typeof val !== "string") return;
+        const trimmed = val.trim();
+        if (trimmed && !seen.has(trimmed)) {{
+          seen.add(trimmed);
+          identifiers.push(trimmed);
+        }}
+      }};
+
       if (Array.isArray(analysisData.identifiers)) {{
-        identifiers = analysisData.identifiers;
-      }} else if (pathwaysList.length > 0 && pathwaysList[0].entities && Array.isArray(pathwaysList[0].entities.exp)) {{
-        identifiers = pathwaysList[0].entities.exp;
+        analysisData.identifiers.forEach(addId);
+      }} else {{
+        pathwaysList.forEach(p => {{
+          if (p.entities && Array.isArray(p.entities.exp)) {{
+            p.entities.exp.forEach(addId);
+          }}
+        }});
       }}
 
       if (identifiers.length === 0) {{
-        identifiers = ["TP53", "MDM2", "BRCA1", "EGFR", "MYC", "PTEN", "RB1", "CDKN2A", "ATM", "CHEK2"];
+        container.style.display = "none";
+        container.innerHTML = "";
+        return;
       }}
 
+      container.style.display = "flex";
       const chipsHtml = identifiers.map(id => `
-        <span class="gene-chip ${{activeSelectedGene === id ? 'active' : ''}}" onclick="filterByCandidateEntity('${{id}}')">
-          <span>${{id}}</span>
+        <span class="gene-chip ${{activeSelectedGene === id ? 'active' : ''}}" data-gene="${{escapeHtml(id)}}">
+          <span>${{escapeHtml(id)}}</span>
         </span>
       `).join("");
 
@@ -1095,19 +1273,8 @@ def generate_dashboard_html(
 
       const banner = document.getElementById("active-gene-banner");
       const nameElem = document.getElementById("active-gene-name");
-      const countElem = document.getElementById("active-gene-count");
-
-      const matchCount = pathwaysList.filter(p => {{
-        const name = (p.name || "").toLowerCase();
-        const geneLower = geneName.toLowerCase();
-        const inName = name.includes(geneLower);
-        const inExp = p.entities && Array.isArray(p.entities.exp) && p.entities.exp.some(e => String(e).toLowerCase() === geneLower);
-        return inName || inExp;
-      }}).length;
-
-      if (banner && nameElem && countElem) {{
+      if (banner && nameElem) {{
         nameElem.textContent = geneName;
-        countElem.textContent = matchCount;
         banner.style.display = "flex";
       }}
 

@@ -30,6 +30,129 @@ import dashboard_template  # noqa: E402
 import reactome_analysis  # noqa: E402
 
 NODE_BIN = shutil.which("node")
+requires_node = pytest.mark.skipif(NODE_BIN is None, reason="Node.js not installed")
+_REACTOME_DATA_RE = re.compile(
+    r'<script id="reactome-data" type="application/json">\s*(.*?)\s*</script>',
+    re.S,
+)
+
+_DASHBOARD_VM_HARNESS = r"""
+const vm = require("vm");
+const fs = require("fs");
+
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeEl(id, initial = {}) {
+  const attrs = Object.assign({}, initial.attrs || {});
+  const listeners = {};
+  const classes = new Set();
+  return {
+    id,
+    textContent: initial.textContent ?? "",
+    innerHTML: "",
+    value: initial.value ?? "",
+    title: "",
+    style: {},
+    classList: {
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      contains: (c) => classes.has(c),
+      toggle: (c, force) => {
+        const on = force !== undefined ? Boolean(force) : !classes.has(c);
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+    },
+    setAttribute: (k, v) => { attrs[k] = String(v); },
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    addEventListener: (ev, fn) => { (listeners[ev] ||= []).push(fn); },
+    dispatch: (ev, eventObj) => { (listeners[ev] || []).forEach((fn) => fn(eventObj)); },
+    scrollIntoView: () => {},
+  };
+}
+
+const elements = {
+  "reactome-data": makeEl("reactome-data", { textContent: payload.rawData }),
+  "themeBtnLight": makeEl("themeBtnLight", { attrs: { "data-theme": "light", "aria-pressed": "false" } }),
+  "themeBtnDark": makeEl("themeBtnDark", { attrs: { "data-theme": "dark", "aria-pressed": "false" } }),
+  "themeBtnSystem": makeEl("themeBtnSystem", { attrs: { "data-theme": "system", "aria-pressed": "false" } }),
+  "stat-total-pathways": makeEl("stat-total-pathways"),
+  "stat-top-pathway": makeEl("stat-top-pathway"),
+  "stat-top-fdr": makeEl("stat-top-fdr"),
+  "stat-token": makeEl("stat-token"),
+  "stat-entities": makeEl("stat-entities"),
+  "bar-chart-container": makeEl("bar-chart-container"),
+  "distribution-chart-container": makeEl("distribution-chart-container"),
+  "table-body": makeEl("table-body"),
+  "search-input": makeEl("search-input", { value: "" }),
+  "fdr-filter": makeEl("fdr-filter", { value: "0.05" }),
+  "highlight-chips-container": makeEl("highlight-chips-container"),
+  "active-gene-banner": makeEl("active-gene-banner"),
+  "active-gene-name": makeEl("active-gene-name"),
+  "active-gene-count": makeEl("active-gene-count"),
+  "pathways-table-card": makeEl("pathways-table-card"),
+  "diagram-viewport": makeEl("diagram-viewport"),
+  "diagram-stage": makeEl("diagram-stage"),
+  "zoom-level-badge": makeEl("zoom-level-badge"),
+  "fullscreen-exit-btn": makeEl("fullscreen-exit-btn"),
+  "fullscreen-btn": makeEl("fullscreen-btn"),
+};
+
+const docAttrs = { "data-theme": "light" };
+const storageMap = {};
+if (payload.savedTheme !== null && payload.savedTheme !== undefined) {
+  storageMap["reactome_theme"] = String(payload.savedTheme);
+}
+const localStorage = payload.throwStorage
+  ? {
+      getItem: () => { throw new Error("SecurityError: storage blocked"); },
+      setItem: () => { throw new Error("SecurityError: storage blocked"); },
+    }
+  : {
+      getItem: (k) => (k in storageMap ? storageMap[k] : null),
+      setItem: (k, v) => { storageMap[k] = String(v); },
+    };
+
+let mediaMatches = Boolean(payload.prefersDark);
+const mediaListeners = [];
+const mql = {
+  get matches() { return mediaMatches; },
+  addEventListener: (ev, fn) => { if (ev === "change") mediaListeners.push(fn); },
+};
+
+const winListeners = {};
+const sandbox = {
+  console: { error: () => {}, log: () => {} },
+  localStorage,
+  window: {
+    matchMedia: () => mql,
+    addEventListener: (ev, fn) => { (winListeners[ev] ||= []).push(fn); },
+  },
+  document: {
+    documentElement: {
+      getAttribute: (k) => docAttrs[k] ?? null,
+      setAttribute: (k, v) => { docAttrs[k] = String(v); },
+    },
+    getElementById: (id) => elements[id] || null,
+  },
+  __elements: elements,
+  __docAttrs: docAttrs,
+  __storageMap: storageMap,
+  __triggerMediaChange: (nextMatches) => {
+    mediaMatches = Boolean(nextMatches);
+    mediaListeners.forEach((fn) => fn({ matches: mediaMatches }));
+  },
+};
+sandbox.globalThis = sandbox;
+
+vm.createContext(sandbox);
+vm.runInContext(payload.headJsCode, sandbox);
+sandbox.__afterHeadDocAttrs = Object.assign({}, docAttrs);
+vm.runInContext(payload.jsCode, sandbox);
+vm.runInContext("init();", sandbox);
+const out = vm.runInContext("(function() {\n" + payload.tail + "\n})();", sandbox);
+process.stdout.write(JSON.stringify(out));
+"""
 
 
 class FakeResponse:
@@ -68,7 +191,6 @@ class FakeHttpClient:
     def __init__(self, base_url: str, qps: float, **kwargs: object) -> None:
         self.base_url = base_url
         self.qps = qps
-        self.kwargs = kwargs
         FakeHttpClient.init_kwargs.append({"base_url": base_url, "qps": qps, **kwargs})
 
     def fetch(
@@ -121,129 +243,59 @@ def isolate_env_and_http(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
     monkeypatch.setattr(reactome_analysis, "polite_http", fake_mod)
 
 
+@pytest.fixture(scope="module")
+def dashboard_sample_html() -> str:
+    return (REPO_ROOT / "dashboard_sample.html").read_text(encoding="utf-8")
+
+
+def _single_pathway_data(token: str) -> dict[str, object]:
+    return {
+        "summary": {"token": token},
+        "pathways": [
+            {
+                "stId": "R-HSA-1",
+                "name": "Cell Cycle",
+                "entities": {"found": 4, "total": 20, "ratio": 0.2, "pValue": 1e-5, "fdr": 1e-4, "exp": []},
+            }
+        ],
+    }
+
+
 def _run_cli(argv: list[str]) -> None:
-    parser = reactome_analysis._build_parser()
+    fast_cmd = argv[0] if argv and argv[0] in reactome_analysis._COMMAND_MAP else None
+    parser = reactome_analysis._build_parser(fast_cmd)
     args = parser.parse_args(argv)
-    cmd_map = {c["name"]: c for c in reactome_analysis.COMMANDS}
-    reactome_analysis._dispatch(cmd_map[args.subcommand], args)
+    reactome_analysis._dispatch(reactome_analysis._COMMAND_MAP[args.subcommand], args)
 
 
-def _run_dashboard_js(html_content: str, script_tail: str, *, throw_storage: bool = False) -> dict[str, object]:
-    """Execute the dashboard's embedded script in a minimal Node.js VM harness."""
+def _run_dashboard_js(
+    html_content: str,
+    script_tail: str,
+    *,
+    throw_storage: bool = False,
+    prefers_dark: bool = False,
+    saved_theme: str | None = None,
+) -> dict[str, object]:
+    """Execute the dashboard's embedded scripts (anti-FOUC head + main) in a Node.js VM harness."""
     assert NODE_BIN is not None, "node is required for dashboard JS tests"
-    data_match = re.search(
-        r'<script id="reactome-data" type="application/json">\s*(.*?)\s*</script>',
-        html_content,
-        re.S,
-    )
+    head_match = re.search(r"<head>.*?<script>\s*(.*?)\s*</script>.*?</head>", html_content, re.S)
+    assert head_match is not None, "anti-FOUC head script block missing"
+    data_match = _REACTOME_DATA_RE.search(html_content)
     assert data_match is not None, "reactome-data script block missing"
-    # Extract the inline JS <script> block right after reactome-data.
-    tail_after_data = html_content[data_match.end() :]
-    js_match = re.search(r"<script>\s*(.*?)\s*</script>", tail_after_data, re.S)
+    js_match = re.search(r"<script>\s*(.*?)\s*</script>", html_content[data_match.end() :], re.S)
     assert js_match is not None, "dashboard inline JS block missing"
 
-    harness = r"""
-const vm = require("vm");
-const fs = require("fs");
-
-const payload = JSON.parse(fs.readFileSync(0, "utf8"));
-
-function makeEl(id, initial = {}) {
-  const attrs = Object.assign({}, initial.attrs || {});
-  const listeners = {};
-  const classes = new Set();
-  return {
-    id,
-    textContent: initial.textContent ?? "",
-    innerHTML: "",
-    value: initial.value ?? "",
-    title: "",
-    style: {},
-    classList: {
-      add: (c) => classes.add(c),
-      remove: (c) => classes.delete(c),
-      contains: (c) => classes.has(c),
-    },
-    setAttribute: (k, v) => { attrs[k] = String(v); },
-    getAttribute: (k) => (k in attrs ? attrs[k] : null),
-    addEventListener: (ev, fn) => { (listeners[ev] ||= []).push(fn); },
-    dispatch: (ev, eventObj) => { (listeners[ev] || []).forEach((fn) => fn(eventObj)); },
-    scrollIntoView: () => {},
-  };
-}
-
-const elements = {
-  "reactome-data": makeEl("reactome-data", { textContent: payload.rawData }),
-  "theme-text": makeEl("theme-text"),
-  "theme-icon": makeEl("theme-icon"),
-  "stat-total-pathways": makeEl("stat-total-pathways"),
-  "stat-top-pathway": makeEl("stat-top-pathway"),
-  "stat-top-fdr": makeEl("stat-top-fdr"),
-  "stat-token": makeEl("stat-token"),
-  "stat-entities": makeEl("stat-entities"),
-  "bar-chart-container": makeEl("bar-chart-container"),
-  "distribution-chart-container": makeEl("distribution-chart-container"),
-  "table-body": makeEl("table-body"),
-  "search-input": makeEl("search-input", { value: "" }),
-  "fdr-filter": makeEl("fdr-filter", { value: "0.05" }),
-  "highlight-chips-container": makeEl("highlight-chips-container"),
-  "active-gene-banner": makeEl("active-gene-banner"),
-  "active-gene-name": makeEl("active-gene-name"),
-  "active-gene-count": makeEl("active-gene-count"),
-  "pathways-table-card": makeEl("pathways-table-card"),
-  "diagram-viewport": makeEl("diagram-viewport"),
-  "diagram-stage": makeEl("diagram-stage"),
-  "zoom-level-badge": makeEl("zoom-level-badge"),
-  "fullscreen-exit-btn": makeEl("fullscreen-exit-btn"),
-  "fullscreen-btn": makeEl("fullscreen-btn"),
-};
-
-const docAttrs = { "data-theme": "light" };
-const storageMap = {};
-const localStorage = payload.throwStorage
-  ? {
-      getItem: () => { throw new Error("SecurityError: storage blocked"); },
-      setItem: () => { throw new Error("SecurityError: storage blocked"); },
-    }
-  : {
-      getItem: (k) => (k in storageMap ? storageMap[k] : null),
-      setItem: (k, v) => { storageMap[k] = String(v); },
-    };
-
-const winListeners = {};
-const sandbox = {
-  console: { error: () => {}, log: () => {} },
-  localStorage,
-  window: {
-    matchMedia: () => ({ matches: false }),
-    addEventListener: (ev, fn) => { (winListeners[ev] ||= []).push(fn); },
-  },
-  document: {
-    documentElement: {
-      getAttribute: (k) => docAttrs[k] ?? null,
-      setAttribute: (k, v) => { docAttrs[k] = String(v); },
-    },
-    getElementById: (id) => elements[id] || null,
-  },
-  __elements: elements,
-  __docAttrs: docAttrs,
-};
-sandbox.globalThis = sandbox;
-
-vm.createContext(sandbox);
-vm.runInContext(payload.jsCode, sandbox);
-vm.runInContext("init();", sandbox);
-const out = vm.runInContext("(function() {\n" + payload.tail + "\n})();", sandbox);
-process.stdout.write(JSON.stringify(out));
-"""
     proc = subprocess.run(
-        [NODE_BIN, "-e", harness],
+        [NODE_BIN, "-e", _DASHBOARD_VM_HARNESS],
         input=json.dumps(
             {
                 "rawData": data_match.group(1),
+                "headJsCode": head_match.group(1),
                 "jsCode": js_match.group(1),
                 "tail": script_tail,
                 "throwStorage": throw_storage,
+                "prefersDark": prefers_dark,
+                "savedTheme": saved_theme,
             }
         ),
         text=True,
@@ -281,11 +333,7 @@ def test_dashboard_escapes_script_breakout_and_title() -> None:
     assert "\\u003c/script\\u003e\\u003cscript\\u003ealert(2)\\u003c/script\\u003e" in html_out
 
     # Ensure embedded JSON still parses back to the exact original object.
-    match = re.search(
-        r'<script id="reactome-data" type="application/json">\s*(.*?)\s*</script>',
-        html_out,
-        re.S,
-    )
+    match = _REACTOME_DATA_RE.search(html_out)
     assert match is not None
     assert json.loads(match.group(1)) == malicious_data
 
@@ -345,7 +393,7 @@ def test_dashboard_rejects_invalid_utf8_svg(tmp_path: pathlib.Path) -> None:
         dashboard_template.generate_dashboard_html({"pathways": []}, diagram_path=str(svg_file))
 
 
-@pytest.mark.skipif(NODE_BIN is None, reason="Node.js not installed")
+@requires_node
 def test_dashboard_dom_xss_escaping_and_delegated_clicks() -> None:
     data = {
         "summary": {"token": "TOK1", "type": '<img src=x onerror="alert(1)">'},
@@ -497,6 +545,8 @@ def test_input_truthiness_mutual_exclusion_and_empty_fail_closed(tmp_path: pathl
 
 def test_all_53_commands_registered_and_parity_fixed(tmp_path: pathlib.Path) -> None:
     assert len(reactome_analysis.COMMANDS) == 53
+    full_parser = reactome_analysis._build_parser()
+    assert len(full_parser._subparsers._group_actions[0].choices) == 53
     out_file = tmp_path / "out.json"
 
     # token-binned wires --bin-size to binSize query param.
@@ -605,40 +655,206 @@ def test_dashboard_cli_input_and_diagram_fail_closed_and_bom(tmp_path: pathlib.P
 # ==============================================================================
 
 
-@pytest.mark.skipif(NODE_BIN is None, reason="Node.js not installed")
+@requires_node
 def test_localstorage_security_error_does_not_abort_dashboard_init() -> None:
-    data = {
-        "summary": {"token": "TOK_STORAGE"},
-        "pathways": [
-            {
-                "stId": "R-HSA-1",
-                "name": "Cell Cycle",
-                "entities": {"found": 4, "total": 20, "ratio": 0.2, "pValue": 1e-5, "fdr": 1e-4, "exp": []},
-            }
-        ],
-    }
-    html_out = dashboard_template.generate_dashboard_html(data)
+    html_out = dashboard_template.generate_dashboard_html(_single_pathway_data("TOK_STORAGE"))
     res = _run_dashboard_js(
         html_out,
         """
-        toggleTheme();
+        __elements["themeBtnDark"].dispatch("click");
         return {
           total: __elements["stat-total-pathways"].textContent,
           theme: __docAttrs["data-theme"],
+          preference: __docAttrs["data-theme-preference"],
           hasTableRow: __elements["table-body"].innerHTML.includes("R-HSA-1"),
           hasBarChart: __elements["bar-chart-container"].innerHTML.includes("<svg"),
         };
         """,
         throw_storage=True,
     )
-    assert res == {"total": 1, "theme": "dark", "hasTableRow": True, "hasBarChart": True}
+    assert res == {
+        "total": 1,
+        "theme": "dark",
+        "preference": "dark",
+        "hasTableRow": True,
+        "hasBarChart": True,
+    }
 
 
-@pytest.mark.skipif(NODE_BIN is None, reason="Node.js not installed")
-def test_committed_dashboard_sample_in_parity_with_template() -> None:
-    sample_html = (REPO_ROOT / "dashboard_sample.html").read_text(encoding="utf-8")
+def _assert_icon_only_theme_selector_markup(html_content: str) -> None:
+    """Assert icon-only Light/Dark/System selector markup and scoped theme CSS."""
+    assert 'id="theme-btn"' not in html_content
+    assert 'id="theme-text"' not in html_content
+    assert "onclick=\"toggleTheme()\"" not in html_content
+
+    style_match = re.search(r"<style>(.*?)</style>", html_content, re.S)
+    assert style_match is not None
+    # Bare [data-theme="dark"] would inadvertently match #themeBtnDark[data-theme="dark"].
+    assert ':root[data-theme="dark"]' in style_match.group(1)
+    assert re.search(r'(?<!:root)\[data-theme="(?:dark|light)"\]', style_match.group(1)) is None
+
+    group_match = re.search(
+        r'<div id="themeSelector"[^>]*role="group"[^>]*aria-label="Color theme"[^>]*>(.*?)</div>',
+        html_content,
+        re.S,
+    )
+    assert group_match is not None, "themeSelector group missing"
+    group_inner = group_match.group(1)
+
+    buttons = re.findall(r"<button\b([^>]*)>(.*?)</button>", group_inner, re.S)
+    assert len(buttons) == 3
+
+    expected = [
+        ("themeBtnLight", "light", "Light theme"),
+        ("themeBtnDark", "dark", "Dark theme"),
+        ("themeBtnSystem", "system", "System theme"),
+    ]
+    for (attrs, body), (btn_id, mode, label) in zip(buttons, expected, strict=True):
+        assert f'id="{btn_id}"' in attrs
+        assert f'data-theme="{mode}"' in attrs
+        assert f'title="{label}"' in attrs
+        assert f'aria-label="{label}"' in attrs
+        assert 'aria-pressed="false"' in attrs
+        assert "onclick=" not in attrs
+        assert "<svg " in body and "</svg>" in body
+        visible_text = re.sub(r"<[^>]+>", "", body).strip()
+        assert visible_text == "", f"Theme button {btn_id} must have zero visible text, got {visible_text!r}"
+
+    # Ensure no stray visible text exists between the buttons inside #themeSelector.
+    group_without_buttons = re.sub(r"<button\b.*?</button>", "", group_inner, flags=re.S)
+    assert re.sub(r"<[^>]+>", "", group_without_buttons).strip() == ""
+
+
+def test_theme_selector_icon_only_markup_in_template_and_sample(dashboard_sample_html: str) -> None:
+    generated = dashboard_template.generate_dashboard_html({"pathways": []})
+    _assert_icon_only_theme_selector_markup(generated)
+    _assert_icon_only_theme_selector_markup(dashboard_sample_html)
+
+
+@requires_node
+def test_theme_selector_light_dark_system_and_live_media_updates() -> None:
+    html_out = dashboard_template.generate_dashboard_html(_single_pathway_data("TOK_THEME"))
+
+    # Default preference is "system": follows OS dark preference (anti-FOUC + init + live updates).
     res = _run_dashboard_js(
-        sample_html,
+        html_out,
+        """
+        const btnState = () => ({
+          light: [__elements["themeBtnLight"].getAttribute("aria-pressed"), __elements["themeBtnLight"].classList.contains("active")],
+          dark: [__elements["themeBtnDark"].getAttribute("aria-pressed"), __elements["themeBtnDark"].classList.contains("active")],
+          system: [__elements["themeBtnSystem"].getAttribute("aria-pressed"), __elements["themeBtnSystem"].classList.contains("active")],
+        });
+        const initial = {
+          afterHead: __afterHeadDocAttrs,
+          theme: __docAttrs["data-theme"],
+          pref: __docAttrs["data-theme-preference"],
+          btns: btnState(),
+          barIsDark: __elements["bar-chart-container"].innerHTML.includes("#38bdf8"),
+          distIsDark: __elements["distribution-chart-container"].innerHTML.includes("#38bdf8"),
+        };
+
+        // Live system switch dark -> light updates effective theme and refreshes SVG charts.
+        __triggerMediaChange(false);
+        const afterMediaLight = {
+          theme: __docAttrs["data-theme"],
+          pref: __docAttrs["data-theme-preference"],
+          barIsLight: __elements["bar-chart-container"].innerHTML.includes("#2563eb"),
+          distIsLight: __elements["distribution-chart-container"].innerHTML.includes("#2563eb"),
+        };
+
+        // Clicking Dark persists "dark" and locks against OS media changes.
+        __elements["themeBtnDark"].dispatch("click");
+        __triggerMediaChange(false);
+        const afterDarkClick = {
+          theme: __docAttrs["data-theme"],
+          pref: __docAttrs["data-theme-preference"],
+          stored: __storageMap["reactome_theme"],
+          btns: btnState(),
+          barIsDark: __elements["bar-chart-container"].innerHTML.includes("#38bdf8"),
+        };
+
+        // Clicking Light persists "light" and locks against OS dark change.
+        __elements["themeBtnLight"].dispatch("click");
+        __triggerMediaChange(true);
+        const afterLightClick = {
+          theme: __docAttrs["data-theme"],
+          pref: __docAttrs["data-theme-preference"],
+          stored: __storageMap["reactome_theme"],
+          btns: btnState(),
+          barIsLight: __elements["bar-chart-container"].innerHTML.includes("#2563eb"),
+        };
+
+        // Clicking System returns to live OS dark preference (currently true).
+        __elements["themeBtnSystem"].dispatch("click");
+        const afterSystemClick = {
+          theme: __docAttrs["data-theme"],
+          pref: __docAttrs["data-theme-preference"],
+          stored: __storageMap["reactome_theme"],
+          btns: btnState(),
+          barIsDark: __elements["bar-chart-container"].innerHTML.includes("#38bdf8"),
+        };
+
+        return { initial, afterMediaLight, afterDarkClick, afterLightClick, afterSystemClick };
+        """,
+        prefers_dark=True,
+    )
+
+    assert res["initial"]["afterHead"] == {"data-theme": "dark", "data-theme-preference": "system"}
+    assert res["initial"]["theme"] == "dark"
+    assert res["initial"]["pref"] == "system"
+    assert res["initial"]["btns"] == {"light": ["false", False], "dark": ["false", False], "system": ["true", True]}
+    assert res["initial"]["barIsDark"] is True
+    assert res["initial"]["distIsDark"] is True
+
+    assert res["afterMediaLight"] == {"theme": "light", "pref": "system", "barIsLight": True, "distIsLight": True}
+    assert res["afterDarkClick"] == {
+        "theme": "dark",
+        "pref": "dark",
+        "stored": "dark",
+        "btns": {"light": ["false", False], "dark": ["true", True], "system": ["false", False]},
+        "barIsDark": True,
+    }
+    assert res["afterLightClick"] == {
+        "theme": "light",
+        "pref": "light",
+        "stored": "light",
+        "btns": {"light": ["true", True], "dark": ["false", False], "system": ["false", False]},
+        "barIsLight": True,
+    }
+    assert res["afterSystemClick"] == {
+        "theme": "dark",
+        "pref": "system",
+        "stored": "system",
+        "btns": {"light": ["false", False], "dark": ["false", False], "system": ["true", True]},
+        "barIsDark": True,
+    }
+
+    # Saved explicit "light" overrides prefers_dark=True from the anti-FOUC script onward.
+    saved_res = _run_dashboard_js(
+        html_out,
+        """
+        return {
+          afterHead: __afterHeadDocAttrs,
+          theme: __docAttrs["data-theme"],
+          pref: __docAttrs["data-theme-preference"],
+          lightPressed: __elements["themeBtnLight"].getAttribute("aria-pressed"),
+        };
+        """,
+        prefers_dark=True,
+        saved_theme="light",
+    )
+    assert saved_res == {
+        "afterHead": {"data-theme": "light", "data-theme-preference": "light"},
+        "theme": "light",
+        "pref": "light",
+        "lightPressed": "true",
+    }
+
+
+@requires_node
+def test_committed_dashboard_sample_in_parity_with_template(dashboard_sample_html: str) -> None:
+    res = _run_dashboard_js(
+        dashboard_sample_html,
         """
         return {
           total: __elements["stat-total-pathways"].textContent,
@@ -655,7 +871,7 @@ def test_committed_dashboard_sample_in_parity_with_template() -> None:
     assert "TP53" not in str(res["chipsHtml"])
 
 
-@pytest.mark.skipif(NODE_BIN is None, reason="Node.js not installed")
+@requires_node
 def test_scientific_data_rendering_fdr_zero_null_no_fake_genes_and_bar_chart_stability() -> None:
     yeast_data = {
         "summary": {"token": "YEAST123", "type": "OVERREPRESENTATION"},
@@ -690,17 +906,16 @@ def test_scientific_data_rendering_fdr_zero_null_no_fake_genes_and_bar_chart_sta
 
         // Show all pathways and sort ascending by FDR (col 5).
         __elements["fdr-filter"].value = "1.0";
-        sortColumn = 0; // force fresh ascending sort on col 5
+        sortTable(0);
         sortTable(5);
         const orderAfterFdrSort = pathwaysList.map(p => p.stId);
         const tableHtmlAll = __elements["table-body"].innerHTML;
 
-        // Capture initial bar chart order, then sort table by Name DESC and toggle theme.
+        // Capture initial bar chart order, then sort table by Name DESC and switch theme.
         const barBefore = __elements["bar-chart-container"].innerHTML;
-        sortColumn = 1;
-        sortAsc = true;
+        sortTable(1);
         sortTable(1); // flips to DESC by name (Zeta first)
-        toggleTheme();
+        setTheme("dark");
         const barAfter = __elements["bar-chart-container"].innerHTML;
 
         return {
@@ -735,12 +950,12 @@ def test_scientific_data_rendering_fdr_zero_null_no_fake_genes_and_bar_chart_sta
     missing_row = table_html.split("R-SCE-3")[1].split("</tr>")[0]
     assert "0.000e+0" not in missing_row
 
-    # Bar chart keeps Alpha (fdr=0) ahead of Zeta (fdr=0.04) even after sortTable + toggleTheme.
+    # Bar chart keeps Alpha (fdr=0) ahead of Zeta (fdr=0.04) even after sortTable + setTheme.
     assert 0 <= int(res["barBeforeFirstIdx"]) < int(res["barBeforeSecondIdx"])
     assert 0 <= int(res["barAfterFirstIdx"]) < int(res["barAfterSecondIdx"])
 
 
-@pytest.mark.skipif(NODE_BIN is None, reason="Node.js not installed")
+@requires_node
 def test_active_gene_banner_count_respects_fdr_filter() -> None:
     data = {
         "identifiers": ["GENE1"],
@@ -785,7 +1000,7 @@ def test_active_gene_banner_count_respects_fdr_filter() -> None:
     ],
 )
 def test_cli_rejects_nan_and_out_of_bounds_numeric_flags(bad_argv: list[str]) -> None:
-    parser = reactome_analysis._build_parser()
+    parser = reactome_analysis._build_parser(bad_argv[0])
     with pytest.raises(SystemExit) as exc_info:
         parser.parse_args(bad_argv)
     assert exc_info.value.code == 2

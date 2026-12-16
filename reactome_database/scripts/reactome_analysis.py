@@ -56,8 +56,16 @@ _COMMON_PARAM_MAP = (
     ("interactors", "interactors"),
 )
 DEFAULT_SPECIES = "Homo sapiens"
+_DEFAULT_QPS = 1.0
+_DEFAULT_TIMEOUT = 30.0
+_DEFAULT_MAX_RETRIES = 3
+_DEFAULT_USER_AGENT = "reactome-database-visualize-skill/1.0"
+_DEFAULT_PAGE_SIZE = 20
+_DEFAULT_PAGE = 1
 LARGE_FILE_THRESHOLD = 100_000
 EULA_LICENSE_FILE = ".licenses/reactome_database_LICENSE.txt"
+_FILENAME_SANITIZE = str.maketrans({"\r": "", "\n": "", '"': "_"})
+_PATH_FORMATTER = string.Formatter()
 
 EULA_NOTICE = (
     "================================================================================\n"
@@ -89,6 +97,7 @@ def _write_bytes_atomic(dest: pathlib.Path, data: bytes) -> None:
     """Atomically write raw bytes to dest without newline translation."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: str | None = None
+    replaced = False
     try:
         with tempfile.NamedTemporaryFile(
             mode="wb",
@@ -99,15 +108,14 @@ def _write_bytes_atomic(dest: pathlib.Path, data: bytes) -> None:
         ) as tmp:
             tmp_path = tmp.name
             tmp.write(data)
-        try:
-            os.replace(tmp_path, dest)
-        except IsADirectoryError as err:
-            raise ValueError(f"--output path is a directory: {dest}") from err
-    except Exception:
-        if tmp_path:
+        os.replace(tmp_path, dest)
+        replaced = True
+    except IsADirectoryError as err:
+        raise ValueError(f"--output path is a directory: {dest}") from err
+    finally:
+        if not replaced and tmp_path:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
-        raise
 
 
 def _license_fallback_path() -> pathlib.Path:
@@ -180,7 +188,11 @@ def _filter_pathways(
         entities = pathway.get("entities")
         if not isinstance(entities, dict):
             continue
-        if all((val := _finite_float(entities.get(key))) is not None and val <= limit for key, limit in checks):
+        for key, limit in checks:
+            val = _finite_float(entities.get(key))
+            if val is None or val > limit:
+                break
+        else:
             filtered.append(pathway)
 
     return {**data, "pathways": filtered}
@@ -194,10 +206,11 @@ def _summarize_result(data: typing.Any, max_items: int = 10) -> typing.Any:
         return data
     for key in ("pathways", "identifiers", "results"):
         items = data.get(key)
-        if isinstance(items, list):
-            if len(items) > max_items:
-                return {**data, key: items[:max_items], "_truncated": True}
-            break
+        if not isinstance(items, list):
+            continue
+        if len(items) > max_items:
+            return {**data, key: items[:max_items], "_truncated": True}
+        return data
     return data
 
 
@@ -225,9 +238,10 @@ def _write_output(content: bytes | str, dest: pathlib.Path) -> None:
 
 def _read_utf8_file(raw_path: str | None, flag: str) -> str:
     """Open and read a regular UTF-8 (optional BOM) file without TOCTOU pre-checks."""
-    if raw_path is None or not str(raw_path).strip():
+    cleaned = "" if raw_path is None else str(raw_path).strip()
+    if not cleaned:
         raise ValueError(f"{flag} path must not be empty.")
-    path = pathlib.Path(str(raw_path).strip()).expanduser()
+    path = pathlib.Path(cleaned).expanduser()
     try:
         with open(path, "r", encoding="utf-8-sig") as fh:
             if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
@@ -275,7 +289,7 @@ def _build_multipart_payload(
 ) -> tuple[bytes, dict[str, str]]:
     """Construct multipart/form-data payload with a unique boundary."""
     boundary = f"----ReactomeBoundary{secrets.token_hex(16)}"
-    safe_filename = filename.replace("\r", "").replace("\n", "").replace('"', "_") or "identifiers.txt"
+    safe_filename = filename.translate(_FILENAME_SANITIZE) or "identifiers.txt"
     preamble = (
         f"--{boundary}\r\n"
         f'Content-Disposition: form-data; name="file"; filename="{safe_filename}"\r\n'
@@ -295,8 +309,8 @@ def _build_query_params(cmd_spec: dict[str, typing.Any], args: argparse.Namespac
     page_size = getattr(args, "page_size", None)
     page_num = getattr(args, "page", None)
     if page_size is not None or page_num is not None:
-        params["pageSize"] = str(page_size if page_size is not None else 20)
-        params["page"] = str(page_num if page_num is not None else 1)
+        params["pageSize"] = str(page_size if page_size is not None else _DEFAULT_PAGE_SIZE)
+        params["page"] = str(page_num if page_num is not None else _DEFAULT_PAGE)
 
     for flag_attr, query_key in (*_COMMON_PARAM_MAP, *cmd_spec.get("param_map", ())):
         # Omit arguments already interpolated into the route path (e.g. report/download commands).
@@ -314,7 +328,7 @@ def _resolve_url_path(cmd_spec: dict[str, typing.Any], args: argparse.Namespace)
     """Format path templates with validated, percent-encoded arguments."""
     path_template: str = cmd_spec["path"]
     fmt_kwargs: dict[str, str] = {}
-    for _, key, _, _ in string.Formatter().parse(path_template):
+    for _, key, _, _ in _PATH_FORMATTER.parse(path_template):
         if key is None or key in fmt_kwargs:
             continue
         val = getattr(args, key, None)
@@ -332,53 +346,94 @@ def _resolve_url_path(cmd_spec: dict[str, typing.Any], args: argparse.Namespace)
 
 
 def _run_dashboard(args: argparse.Namespace, dest: pathlib.Path) -> None:
-    analysis_json = json.loads(_read_utf8_file(getattr(args, "input", None), "--input"))
+    analysis_json = _parse_json_input(_read_utf8_file(args.input, "--input"), "dashboard")
     html_content = generate_dashboard_html(
         analysis_json,
-        diagram_path=getattr(args, "diagram", None),
-        title=getattr(args, "title", DEFAULT_DASHBOARD_TITLE),
+        diagram_path=args.diagram,
+        title=args.title,
     )
     _write_output(html_content, dest)
 
 
-def _build_request_body(
-    cmd_spec: dict[str, typing.Any],
-    args: argparse.Namespace,
-) -> tuple[bytes | None, typing.Any, dict[str, str]]:
+class _RequestBody(typing.NamedTuple):
+    data: bytes | None = None
+    json_body: typing.Any = None
+    headers: dict[str, str] | None = None
+
+
+def _read_url_input(args: argparse.Namespace) -> str:
+    """Validate and return an http(s) URL from mutually exclusive --url or --data."""
+    url_arg = getattr(args, "url", None)
+    data_arg = getattr(args, "data", None)
+    if url_arg is not None and data_arg is not None:
+        raise ValueError("Specify only one of --url or --data, not both.")
+    raw_url = url_arg if url_arg is not None else data_arg
+    if raw_url is None:
+        raise ValueError("Input required: provide --url with an http:// or https:// URL.")
+    url_str = str(raw_url).strip()
+    parsed_url = urllib.parse.urlparse(url_str)
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+        raise ValueError(f"Invalid URL (must start with http:// or https://): {raw_url!r}")
+    return url_str
+
+
+def _build_request_body(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> _RequestBody:
     input_type = cmd_spec.get("input_type")
     if input_type is None:
-        return None, None, {}
+        return _RequestBody()
     if input_type == "text":
         text_content = _read_input_text(args, normalize_commas=True)
-        return text_content.encode("utf-8"), None, {"Content-Type": "text/plain"}
+        return _RequestBody(data=text_content.encode("utf-8"), headers={"Content-Type": "text/plain"})
     if input_type == "multipart":
         is_json_form = bool(cmd_spec.get("multipart_json", False))
         text_content = _read_input_text(args, normalize_commas=not is_json_form)
         if is_json_form:
             _parse_json_input(text_content, cmd_spec["name"])
+            default_filename, content_type = "analysis.json", "application/json"
+        else:
+            default_filename, content_type = "identifiers.txt", "text/plain"
         file_arg = getattr(args, "file", None)
-        default_filename = "analysis.json" if is_json_form else "identifiers.txt"
         filename = pathlib.Path(file_arg).name if file_arg else default_filename
-        content_type = "application/json" if is_json_form else "text/plain"
         body, form_headers = _build_multipart_payload(text_content, filename, content_type)
-        return body, None, form_headers
+        return _RequestBody(data=body, headers=form_headers)
     if input_type == "url":
-        url_arg = getattr(args, "url", None)
-        data_arg = getattr(args, "data", None)
-        if url_arg is not None and data_arg is not None:
-            raise ValueError("Specify only one of --url or --data, not both.")
-        raw_url = url_arg if url_arg is not None else data_arg
-        if raw_url is None:
-            raise ValueError("Input required: provide --url with an http:// or https:// URL.")
-        url_str = str(raw_url).strip()
-        parsed_url = urllib.parse.urlparse(url_str)
-        if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
-            raise ValueError(f"Invalid URL (must start with http:// or https://): {raw_url!r}")
-        return url_str.encode("utf-8"), None, {"Content-Type": "text/plain"}
+        return _RequestBody(data=_read_url_input(args).encode("utf-8"), headers={"Content-Type": "text/plain"})
     if input_type == "json_body":
         text_content = _read_input_text(args, normalize_commas=False)
-        return None, _parse_json_input(text_content, cmd_spec["name"]), {}
+        return _RequestBody(json_body=_parse_json_input(text_content, cmd_spec["name"]))
     raise ValueError(f"Unknown input_type {input_type!r} for command '{cmd_spec['name']}'.")
+
+
+def _build_json_payload(
+    handler: str,
+    cmd_spec: dict[str, typing.Any],
+    args: argparse.Namespace,
+    path: str,
+    resp: typing.Any,
+) -> typing.Any:
+    if handler == "text_wrap":
+        return {cmd_spec.get("wrap_key", "result"): resp.text.strip()}
+    if handler == "page_wrap":
+        raw_text = resp.text.strip()
+        return {"page": int(raw_text) if (raw_text.isascii() and raw_text.isdigit()) else raw_text}
+    if handler == "json":
+        try:
+            payload = resp.json()
+        except ValueError as err:
+            snippet = (getattr(resp, "text", "") or "")[:120]
+            raise ValueError(
+                f"Expected JSON response from '{path}', got non-JSON body ({err}): {snippet!r}"
+            ) from err
+        if cmd_spec.get("filterable", False):
+            payload = _filter_pathways(
+                payload,
+                fdr=getattr(args, "fdr", None),
+                p_value=getattr(args, "p_value", None),
+            )
+        if getattr(args, "summary", False):
+            return _summarize_result(payload)
+        return payload
+    raise ValueError(f"Unknown handler {handler!r} for command '{cmd_spec['name']}'.")
 
 
 def _write_response(
@@ -395,30 +450,7 @@ def _write_response(
     if handler == "csv":
         _write_output(resp.text, dest)
         return
-    if handler == "text_wrap":
-        payload: typing.Any = {cmd_spec.get("wrap_key", "result"): resp.text.strip()}
-    elif handler == "page_wrap":
-        raw_text = resp.text.strip()
-        payload = {"page": int(raw_text) if raw_text.isdigit() else raw_text}
-    elif handler == "json":
-        try:
-            payload = resp.json()
-        except ValueError as err:
-            snippet = (getattr(resp, "text", "") or "")[:120]
-            raise ValueError(
-                f"Expected JSON response from '{path}', got non-JSON body ({err}): {snippet!r}"
-            ) from err
-        if cmd_spec.get("filterable", False):
-            payload = _filter_pathways(
-                payload,
-                fdr=getattr(args, "fdr", None),
-                p_value=getattr(args, "p_value", None),
-            )
-        if getattr(args, "summary", False):
-            payload = _summarize_result(payload)
-    else:
-        raise ValueError(f"Unknown handler {handler!r} for command '{cmd_spec['name']}'.")
-
+    payload = _build_json_payload(handler, cmd_spec, args, path, resp)
     _write_output(json.dumps(payload, indent=2), dest)
 
 
@@ -437,8 +469,9 @@ def _dispatch(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> None
     headers: dict[str, str] = {}
     if cmd_spec.get("accept"):
         headers["Accept"] = cmd_spec["accept"]
-    data_bytes, json_body, body_headers = _build_request_body(cmd_spec, args)
-    headers.update(body_headers)
+    req_body = _build_request_body(cmd_spec, args)
+    if req_body.headers:
+        headers.update(req_body.headers)
 
     # Record license acknowledgement only after input validation and never for offline dashboard runs.
     _check_and_record_license()
@@ -452,18 +485,23 @@ def _dispatch(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> None
 
     client = polite_http.HttpClient(
         base_url=_BASE_URLS[base],
-        qps=1.0,
-        user_agent=os.environ.get("POLITE_HTTP_USER_AGENT") or "reactome-database-visualize-skill/1.0",
-        timeout=30.0,
-        max_retries=3,
+        qps=_DEFAULT_QPS,
+        user_agent=os.environ.get("POLITE_HTTP_USER_AGENT") or _DEFAULT_USER_AGENT,
+        timeout=_DEFAULT_TIMEOUT,
+        max_retries=_DEFAULT_MAX_RETRIES,
     )
-    resp = client.fetch(
-        path,
-        method=cmd_spec.get("method", "GET").upper(),
-        headers=headers or None,
-        data=data_bytes,
-        json_body=json_body,
-    )
+    try:
+        resp = client.fetch(
+            path,
+            method=cmd_spec.get("method", "GET").upper(),
+            headers=headers or None,
+            data=req_body.data,
+            json_body=req_body.json_body,
+        )
+    finally:
+        close = getattr(client, "close", None)
+        if callable(close):
+            close()
     _write_response(cmd_spec, args, path, resp, dest)
 
 
@@ -547,11 +585,6 @@ def _filename_arg(default: str, prefix: str = "Output") -> dict[str, typing.Any]
     }
 
 
-_FILENAME_DEFAULT_FOUND = _filename_arg("found")
-_FILENAME_DEFAULT_NOTFOUND = _filename_arg("notfound")
-_FILENAME_DEFAULT_PATHWAYS = _filename_arg("pathways")
-_FILENAME_DEFAULT_REPORT = _filename_arg("report", prefix="Report")
-
 _SPECIES_FILTER = {
     "flags": ["--species-filter"],
     "type": str,
@@ -573,7 +606,7 @@ _SPECIES_NAME_DEFAULT_HUMAN = {
     "help": f"Species name (default: '{DEFAULT_SPECIES}')",
 }
 
-_SPECIES_NAME_REPORT = {
+_SPECIES_DEFAULT_HUMAN = {
     "flags": ["--species"],
     "type": str,
     "default": DEFAULT_SPECIES,
@@ -779,7 +812,7 @@ _COMMON_ANALYSIS_ARGS = [
     _SUMMARY,
 ]
 
-_IDENTIFIER_INPUT_ARGS = [
+_DATA_OR_FILE_ARGS = [
     _INPUT_DATA,
     _INPUT_FILE,
 ]
@@ -842,7 +875,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "input_type": "text",
         "handler": "json",
         "filterable": True,
-        "args": _IDENTIFIER_INPUT_ARGS + _COMMON_ANALYSIS_ARGS,
+        "args": _DATA_OR_FILE_ARGS + _COMMON_ANALYSIS_ARGS,
     },
     {
         "name": "analyze-projection",
@@ -853,7 +886,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "input_type": "text",
         "handler": "json",
         "filterable": True,
-        "args": _IDENTIFIER_INPUT_ARGS + _COMMON_ANALYSIS_ARGS,
+        "args": _DATA_OR_FILE_ARGS + _COMMON_ANALYSIS_ARGS,
     },
     {
         "name": "analyze-form",
@@ -864,7 +897,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "input_type": "multipart",
         "handler": "json",
         "filterable": True,
-        "args": _IDENTIFIER_INPUT_ARGS + _COMMON_ANALYSIS_ARGS,
+        "args": _DATA_OR_FILE_ARGS + _COMMON_ANALYSIS_ARGS,
     },
     {
         "name": "analyze-form-projection",
@@ -875,7 +908,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "input_type": "multipart",
         "handler": "json",
         "filterable": True,
-        "args": _IDENTIFIER_INPUT_ARGS + _COMMON_ANALYSIS_ARGS,
+        "args": _DATA_OR_FILE_ARGS + _COMMON_ANALYSIS_ARGS,
     },
     {
         "name": "analyze-url",
@@ -926,7 +959,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "base": "analysis",
         "input_type": "text",
         "handler": "json",
-        "args": [_TOKEN, _INPUT_DATA, _INPUT_FILE, _OUT, _RESOURCE],
+        "args": [_TOKEN, *_DATA_OR_FILE_ARGS, _OUT, _RESOURCE],
     },
     {
         "name": "token-found-all",
@@ -936,7 +969,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "base": "analysis",
         "input_type": "text",
         "handler": "json",
-        "args": [_TOKEN, _INPUT_DATA, _INPUT_FILE, _OUT, _RESOURCE],
+        "args": [_TOKEN, *_DATA_OR_FILE_ARGS, _OUT, _RESOURCE],
     },
     {
         "name": "token-found-all-pathway",
@@ -1003,7 +1036,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "base": "analysis",
         "input_type": "text",
         "handler": "json",
-        "args": [_TOKEN, _RESOURCE, _INPUT_DATA, _INPUT_FILE, _OUT],
+        "args": [_TOKEN, _RESOURCE, *_DATA_OR_FILE_ARGS, _OUT],
     },
     {
         "name": "token-resources",
@@ -1037,7 +1070,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "path": "/download/{token}/entities/found/{resource}/{filename}.csv",
         "base": "analysis",
         "handler": "csv",
-        "args": [_TOKEN, _RESOURCE_DEFAULT_TOTAL, _FILENAME_DEFAULT_FOUND, _OUT],
+        "args": [_TOKEN, _RESOURCE_DEFAULT_TOTAL, _filename_arg("found"), _OUT],
     },
     {
         "name": "download-not-found",
@@ -1045,7 +1078,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "path": "/download/{token}/entities/notfound/{filename}.csv",
         "base": "analysis",
         "handler": "csv",
-        "args": [_TOKEN, _FILENAME_DEFAULT_NOTFOUND, _OUT],
+        "args": [_TOKEN, _filename_arg("notfound"), _OUT],
     },
     {
         "name": "download-pathways",
@@ -1053,7 +1086,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "path": "/download/{token}/pathways/{resource}/{filename}.csv",
         "base": "analysis",
         "handler": "csv",
-        "args": [_TOKEN, _RESOURCE_DEFAULT_TOTAL, _FILENAME_DEFAULT_PATHWAYS, _OUT],
+        "args": [_TOKEN, _RESOURCE_DEFAULT_TOTAL, _filename_arg("pathways"), _OUT],
     },
     # Domain 6: Identifier Mapping
     {
@@ -1065,7 +1098,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "input_type": "text",
         "handler": "json",
         "filterable": True,
-        "args": _IDENTIFIER_INPUT_ARGS + _COMMON_ANALYSIS_ARGS,
+        "args": _DATA_OR_FILE_ARGS + _COMMON_ANALYSIS_ARGS,
     },
     {
         "name": "mapping-projection",
@@ -1076,7 +1109,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "input_type": "text",
         "handler": "json",
         "filterable": True,
-        "args": _IDENTIFIER_INPUT_ARGS + _COMMON_ANALYSIS_ARGS,
+        "args": _DATA_OR_FILE_ARGS + _COMMON_ANALYSIS_ARGS,
     },
     {
         "name": "mapping-form",
@@ -1087,7 +1120,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "input_type": "multipart",
         "handler": "json",
         "filterable": True,
-        "args": _IDENTIFIER_INPUT_ARGS + _COMMON_ANALYSIS_ARGS,
+        "args": _DATA_OR_FILE_ARGS + _COMMON_ANALYSIS_ARGS,
     },
     {
         "name": "mapping-form-projection",
@@ -1098,7 +1131,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "input_type": "multipart",
         "handler": "json",
         "filterable": True,
-        "args": _IDENTIFIER_INPUT_ARGS + _COMMON_ANALYSIS_ARGS,
+        "args": _DATA_OR_FILE_ARGS + _COMMON_ANALYSIS_ARGS,
     },
     {
         "name": "mapping-url",
@@ -1132,7 +1165,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "input_type": "json_body",
         "handler": "json",
         "accept": "application/json",
-        "args": _IDENTIFIER_INPUT_ARGS + [_OUT],
+        "args": _DATA_OR_FILE_ARGS + [_OUT],
     },
     {
         "name": "import-form",
@@ -1144,7 +1177,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "multipart_json": True,
         "handler": "json",
         "accept": "application/json",
-        "args": _IDENTIFIER_INPUT_ARGS + [_OUT],
+        "args": _DATA_OR_FILE_ARGS + [_OUT],
     },
     {
         "name": "import-url",
@@ -1165,7 +1198,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "base": "analysis",
         "handler": "binary",
         "accept": "application/pdf",
-        "args": [_TOKEN, _SPECIES_NAME_REPORT, _FILENAME_DEFAULT_REPORT, _OUT],
+        "args": [_TOKEN, _SPECIES_DEFAULT_HUMAN, _filename_arg("report", prefix="Report"), _OUT],
     },
     # Domain 9: Species Comparison
     {
@@ -1261,7 +1294,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "base": "content",
         "input_type": "text",
         "handler": "json",
-        "args": _IDENTIFIER_INPUT_ARGS + [_OUT],
+        "args": _DATA_OR_FILE_ARGS + [_OUT],
     },
     {
         "name": "search",
@@ -1325,7 +1358,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
     # Domain 15: Interactive UI Dashboard
     {
         "name": "dashboard",
-        "help": "Generate interactive visual HTML dashboard with dark/light mode toggle",
+        "help": "Generate interactive visual HTML dashboard with light/dark/system theme selector",
         "path": "",
         "handler": "dashboard",
         "args": [
@@ -1337,16 +1370,19 @@ COMMANDS: list[dict[str, typing.Any]] = [
     },
 ]
 
+_COMMAND_MAP: dict[str, dict[str, typing.Any]] = {c["name"]: c for c in COMMANDS}
 
-def _build_parser() -> argparse.ArgumentParser:
-    """Build root argument parser with all declarative subcommands."""
+
+def _build_parser(subcommand: str | None = None) -> argparse.ArgumentParser:
+    """Build root argument parser; register only `subcommand` when known for fast CLI startup."""
     parser = argparse.ArgumentParser(
         prog="reactome_analysis",
         description="Declarative CLI for Reactome Analysis and Content Services.",
     )
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
-    for cmd in COMMANDS:
+    commands = (_COMMAND_MAP[subcommand],) if subcommand in _COMMAND_MAP else COMMANDS
+    for cmd in commands:
         sp = subparsers.add_parser(cmd["name"], help=cmd.get("help", ""))
         for arg_spec in cmd.get("args", []):
             flags = arg_spec["flags"]
@@ -1358,11 +1394,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     _configure_stdio()
-    parser = _build_parser()
+    fast_cmd = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in _COMMAND_MAP else None
+    parser = _build_parser(fast_cmd)
     args = parser.parse_args()
 
-    cmd_map = {c["name"]: c for c in COMMANDS}
-    selected_cmd = cmd_map[args.subcommand]
+    selected_cmd = _COMMAND_MAP[args.subcommand]
 
     try:
         _dispatch(selected_cmd, args)

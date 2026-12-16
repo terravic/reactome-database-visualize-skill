@@ -6,6 +6,7 @@
   <title>Reactome Over-Representation Analysis - TP53 Phosphorylation &amp; Feedback Regulation</title>
   <style>
     :root {
+      color-scheme: light;
       --bg-primary: #f8fafc;
       --bg-surface: #ffffff;
       --bg-surface-elevated: #f1f5f9;
@@ -20,11 +21,13 @@
       --success-bg: #ecfdf5;
       --success-text: #059669;
       --card-shadow: 0 1px 3px rgba(0, 0, 0, 0.05), 0 1px 2px rgba(0, 0, 0, 0.03);
+      --theme-btn-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
       --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
 
-    [data-theme="dark"] {
+    :root[data-theme="dark"] {
+      color-scheme: dark;
       --bg-primary: #0b0f19;
       --bg-surface: #111827;
       --bg-surface-elevated: #1e293b;
@@ -39,6 +42,7 @@
       --success-bg: #064e3b;
       --success-text: #34d399;
       --card-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.3), 0 2px 4px -2px rgba(0, 0, 0, 0.3);
+      --theme-btn-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
     }
 
     * {
@@ -47,7 +51,7 @@
       padding: 0;
     }
 
-    body, header, .card, .stat-card, .btn, .theme-toggle, .search-input, .filter-select, .diagram-viewport {
+    body, header, .card, .stat-card, .btn, .theme-selector, .search-input, .filter-select, .diagram-viewport {
       transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
     }
 
@@ -110,22 +114,59 @@
       gap: 0.75rem;
     }
 
-    .theme-toggle {
+    .theme-selector {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 3px;
       background: var(--bg-surface-elevated);
       border: 1px solid var(--border-color);
-      color: var(--text-primary);
-      padding: 0.5rem 0.9rem;
-      border-radius: 8px;
+      border-radius: 10px;
+    }
+
+    .theme-selector-btn {
+      width: 32px;
+      height: 30px;
+      padding: 0;
+      border: 1px solid transparent;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--text-secondary);
       cursor: pointer;
       display: inline-flex;
       align-items: center;
-      gap: 0.4rem;
-      font-size: 0.875rem;
-      font-weight: 500;
+      justify-content: center;
+      transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
     }
 
-    .theme-toggle:hover {
-      border-color: var(--accent);
+    .theme-selector-btn svg {
+      width: 15px;
+      height: 15px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      display: block;
+      pointer-events: none;
+    }
+
+    .theme-selector-btn:hover {
+      color: var(--text-primary);
+      background: var(--bg-surface);
+    }
+
+    .theme-selector-btn:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    .theme-selector-btn.active,
+    .theme-selector-btn[aria-pressed="true"] {
+      background: var(--bg-surface);
+      color: var(--accent);
+      border-color: var(--border-color);
+      box-shadow: var(--theme-btn-active-shadow);
     }
 
     .stats-grid {
@@ -224,14 +265,18 @@
       min-width: 200px;
     }
 
-    .search-input {
-      width: 100%;
+    .search-input,
+    .filter-select {
       padding: 0.5rem 0.85rem;
       background: var(--bg-surface-elevated);
       border: 1px solid var(--border-color);
       border-radius: 8px;
       color: var(--text-primary);
       font-size: 0.875rem;
+    }
+
+    .search-input {
+      width: 100%;
     }
 
     .search-input:focus {
@@ -240,12 +285,6 @@
     }
 
     .filter-select {
-      padding: 0.5rem 0.85rem;
-      background: var(--bg-surface-elevated);
-      border: 1px solid var(--border-color);
-      border-radius: 8px;
-      color: var(--text-primary);
-      font-size: 0.875rem;
       cursor: pointer;
     }
 
@@ -391,7 +430,7 @@
       align-items: center;
       gap: 0.5rem;
       flex-wrap: wrap;
-      padding: 0.6rem 0.25rem 0.6rem 0.25rem;
+      padding: 0.6rem 0.25rem;
       margin-bottom: 0.5rem;
       border-bottom: 1px solid var(--border-color-subtle);
     }
@@ -468,6 +507,25 @@
       font-weight: 700;
     }
   </style>
+  <script>
+    (function () {
+      let mode = "system";
+      try {
+        const saved = localStorage.getItem("reactome_theme");
+        if (saved === "light" || saved === "dark" || saved === "system") {
+          mode = saved;
+        }
+      } catch (_e) {
+        // Storage unavailable (e.g., restricted file:// or sandboxed iframe)
+      }
+      let effective = mode;
+      if (mode === "system") {
+        effective = (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light";
+      }
+      document.documentElement.setAttribute("data-theme", effective);
+      document.documentElement.setAttribute("data-theme-preference", mode);
+    })();
+  </script>
 </head>
 <body>
   <div class="container">
@@ -477,10 +535,25 @@
         <h1>Reactome Over-Representation Analysis - TP53 Phosphorylation &amp; Feedback Regulation</h1>
       </div>
       <div class="header-right">
-        <button id="theme-btn" class="theme-toggle" onclick="toggleTheme()">
-          <svg id="theme-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-          <span id="theme-text">Dark</span>
-        </button>
+        <div id="themeSelector" class="theme-selector" role="group" aria-label="Color theme">
+          <button type="button" id="themeBtnLight" class="theme-selector-btn" data-theme="light" title="Light theme" aria-label="Light theme" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+            </svg>
+          </button>
+          <button type="button" id="themeBtnDark" class="theme-selector-btn" data-theme="dark" title="Dark theme" aria-label="Dark theme" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+          </button>
+          <button type="button" id="themeBtnSystem" class="theme-selector-btn" data-theme="system" title="System theme" aria-label="System theme" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+              <path d="M8 21h8M12 17v4"></path>
+            </svg>
+          </button>
+        </div>
       </div>
     </header>
 
@@ -528,7 +601,7 @@
         <div class="card-title">Enriched Biological Pathways Table</div>
         <div class="table-controls">
           <div class="search-box">
-            <input type="text" id="search-input" class="search-input" placeholder="Search pathways, IDs..." oninput="filterTable()" />
+            <input type="text" id="search-input" class="search-input" placeholder="Search pathways, IDs..." oninput="onSearchInput()" />
           </div>
           <select id="fdr-filter" class="filter-select" onchange="filterTable()">
             <option value="1.0">All Pathways</option>
@@ -543,11 +616,11 @@
 
       <div id="active-gene-banner" class="active-filter-banner">
         <span>Filtering by Candidate Entity: <strong id="active-gene-name">-</strong> (<span id="active-gene-count">0</span> pathways)</span>
-        <button class="btn" style="padding: 0.2rem 0.5rem; font-size: 0.75rem;" onclick="clearActiveGeneFilter()">Clear Filter</button>
+        <button class="btn" style="padding: 0.2rem 0.5rem; font-size: 0.75rem;" onclick="setActiveGeneFilter(null)">Clear Filter</button>
       </div>
 
       <div class="table-wrapper">
-        <table id="pathways-table">
+        <table>
           <thead>
             <tr>
               <th onclick="sortTable(0)">Stable ID ⇕</th>
@@ -566,7 +639,7 @@
 
     <div class="card diagram-panel">
       <div class="card-header">
-        <div class="card-title" id="diagram-title-text">Pathway Diagram Visualization</div>
+        <div class="card-title">Pathway Diagram Visualization</div>
         <div class="diagram-toolbar">
           <button class="btn" onclick="zoomIn()" title="Zoom In">Zoom +</button>
           <button class="btn" onclick="zoomOut()" title="Zoom Out">Zoom -</button>
@@ -593,17 +666,34 @@
 
   <script>
     const DEFAULT_SORT_COLUMN = 5; // FDR
-    const collator = new Intl.Collator();
-    const THEME_BUTTON_STATE = {
-      dark: {
-        label: "Light",
-        iconSvg: '<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>',
-      },
-      light: {
-        label: "Dark",
-        iconSvg: '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>',
-      },
+    const TOP_CHART_LIMIT = 10;
+    const SIGNIFICANCE_FDR_THRESHOLD = 0.05;
+    const MIN_ZOOM = 0.2;
+    const MAX_ZOOM = 5.0;
+    const BUTTON_ZOOM_STEP = 0.25;
+    const WHEEL_ZOOM_STEP = 0.15;
+    const SEARCH_DEBOUNCE_MS = 120;
+    const THEME_STORAGE_KEY = "reactome_theme";
+    const DARK_MEDIA_QUERY = "(prefers-color-scheme: dark)";
+    const THEME_BUTTON_IDS = {
+      light: "themeBtnLight",
+      dark: "themeBtnDark",
+      system: "themeBtnSystem",
     };
+    const THEME_PALETTES = {
+      dark: { accent: "#38bdf8", textPrimary: "#f8fafc", textSecondary: "#94a3b8", track: "#1e293b" },
+      light: { accent: "#2563eb", textPrimary: "#0f172a", textSecondary: "#475569", track: "#e2e8f0" },
+    };
+    const HTML_ESCAPE_RE = /[&<>"']/g;
+    const HTML_ESCAPE_MAP = {
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;",
+    };
+    const collator = new Intl.Collator();
+    const systemThemeMedia = window.matchMedia ? window.matchMedia(DARK_MEDIA_QUERY) : null;
     const SORT_COLUMNS = [
       { isString: true, get: (p) => String(p.stId || "") },
       { isString: true, get: (p) => String(p.name || "") },
@@ -622,6 +712,9 @@
     let sortColumn = DEFAULT_SORT_COLUMN;
     let sortAsc = true;
     let activeSelectedGene = null;
+    let currentThemePreference = "system";
+    let themeButtons = [];
+    let searchDebounceTimer = null;
 
     let zoomLevel = 1.0;
     let panX = 0;
@@ -629,24 +722,16 @@
     let isDragging = false;
     let startX = 0;
     let startY = 0;
-    let diagramStage = null;
-    let zoomLevelBadge = null;
+    let panRafPending = false;
+    let dom = {};
 
     function escapeHtml(val) {
-      return String(val)
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#39;");
-    }
-
-    function finiteNum(val, fallback) {
-      return (typeof val === "number" && Number.isFinite(val)) ? val : fallback;
+      return String(val).replace(HTML_ESCAPE_RE, (ch) => HTML_ESCAPE_MAP[ch]);
     }
 
     function entityNum(pathway, field, fallback = null) {
-      return finiteNum(pathway.entities && pathway.entities[field], fallback);
+      const val = pathway.entities && pathway.entities[field];
+      return (typeof val === "number" && Number.isFinite(val)) ? val : fallback;
     }
 
     function getSummary() {
@@ -655,23 +740,25 @@
     }
 
     function getThemePalette() {
-      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
-      return isDark
-        ? { accent: "#38bdf8", textPrimary: "#f8fafc", textSecondary: "#94a3b8", track: "#1e293b" }
-        : { accent: "#2563eb", textPrimary: "#0f172a", textSecondary: "#475569", track: "#e2e8f0" };
+      return document.documentElement.getAttribute("data-theme") === "dark"
+        ? THEME_PALETTES.dark
+        : THEME_PALETTES.light;
     }
 
     function parseEmbeddedPayload(raw) {
       try {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          return { data: {}, pathways: parsed.filter(p => p && typeof p === "object") };
+          return { data: {}, pathways: parsed.filter((p) => p && typeof p === "object") };
         }
         if (parsed && typeof parsed === "object") {
-          const rawList = Array.isArray(parsed.pathways)
-            ? parsed.pathways
-            : (Array.isArray(parsed.results) ? parsed.results : []);
-          return { data: parsed, pathways: rawList.filter(p => p && typeof p === "object") };
+          let rawList = [];
+          if (Array.isArray(parsed.pathways)) {
+            rawList = parsed.pathways;
+          } else if (Array.isArray(parsed.results)) {
+            rawList = parsed.results;
+          }
+          return { data: parsed, pathways: rawList.filter((p) => p && typeof p === "object") };
         }
       } catch (e) {
         console.error("Could not parse analysis data", e);
@@ -679,24 +766,47 @@
       return { data: {}, pathways: [] };
     }
 
-    function indexPathways(list) {
+    function addUniqueIdentifier(val, seen, out) {
+      if (typeof val !== "string") return;
+      const trimmed = val.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+    }
+
+    function indexPathways(list, hasExplicitIdentifiers) {
       pathwayMeta = new WeakMap();
-      top10Pathways = [];
-      const top10Fdrs = [];
+      const topEntries = [];
       significantCount = 0;
+
+      const seenIds = new Set();
+      const derivedIds = [];
+      if (hasExplicitIdentifiers) {
+        for (const id of analysisData.identifiers) {
+          addUniqueIdentifier(id, seenIds, derivedIds);
+        }
+      }
 
       for (const p of list) {
         const fdr = entityNum(p, "fdr", null);
-        if (fdr !== null && fdr <= 0.05) {
+        if (fdr !== null && fdr <= SIGNIFICANCE_FDR_THRESHOLD) {
           significantCount += 1;
         }
+
         let expLowerSet = null;
-        if (p.entities && Array.isArray(p.entities.exp) && p.entities.exp.length > 0) {
+        const expList = p.entities && Array.isArray(p.entities.exp) ? p.entities.exp : null;
+        if (expList && expList.length > 0) {
           expLowerSet = new Set();
-          for (const entry of p.entities.exp) {
-            if (typeof entry === "string") expLowerSet.add(entry.toLowerCase());
+          for (const entry of expList) {
+            if (typeof entry !== "string") continue;
+            expLowerSet.add(entry.toLowerCase());
+            if (!hasExplicitIdentifiers) {
+              addUniqueIdentifier(entry, seenIds, derivedIds);
+            }
           }
         }
+
         pathwayMeta.set(p, {
           nameLower: String(p.name || "").toLowerCase(),
           stIdLower: String(p.stId || "").toLowerCase(),
@@ -705,50 +815,26 @@
           rowHtml: null,
         });
 
-        // Maintain top-10 by ascending FDR with stable tie order so table sorting cannot alter charts.
+        // Maintain top-N by ascending FDR with stable tie order so table sorting cannot alter charts.
         const sortFdr = fdr !== null ? fdr : Number.POSITIVE_INFINITY;
-        if (top10Pathways.length === 10 && sortFdr >= top10Fdrs[9]) {
+        if (topEntries.length === TOP_CHART_LIMIT && sortFdr >= topEntries[TOP_CHART_LIMIT - 1].fdr) {
           continue;
         }
-        let pos = top10Pathways.length;
-        while (pos > 0 && top10Fdrs[pos - 1] > sortFdr) {
+        let pos = topEntries.length;
+        while (pos > 0 && topEntries[pos - 1].fdr > sortFdr) {
           pos -= 1;
         }
-        top10Pathways.splice(pos, 0, p);
-        top10Fdrs.splice(pos, 0, sortFdr);
-        if (top10Pathways.length > 10) {
-          top10Pathways.pop();
-          top10Fdrs.pop();
+        topEntries.splice(pos, 0, { pathway: p, fdr: sortFdr });
+        if (topEntries.length > TOP_CHART_LIMIT) {
+          topEntries.pop();
         }
       }
+
+      top10Pathways = topEntries.map((entry) => entry.pathway);
+      candidateIdentifiers = derivedIds;
     }
 
-    function collectCandidateIdentifiers() {
-      const seen = new Set();
-      const identifiers = [];
-      const addId = (val) => {
-        if (typeof val !== "string") return;
-        const trimmed = val.trim();
-        if (trimmed && !seen.has(trimmed)) {
-          seen.add(trimmed);
-          identifiers.push(trimmed);
-        }
-      };
-
-      if (Array.isArray(analysisData.identifiers)) {
-        analysisData.identifiers.forEach(addId);
-        return identifiers;
-      }
-      for (const p of pathwaysList) {
-        if (p.entities && Array.isArray(p.entities.exp)) {
-          p.entities.exp.forEach(addId);
-        }
-      }
-      return identifiers;
-    }
-
-    function bindDelegatedClick(containerId, selector, attrName, onMatch) {
-      const container = document.getElementById(containerId);
+    function bindDelegatedClick(container, selector, attrName, onMatch) {
       container.addEventListener("click", (e) => {
         const target = e.target && typeof e.target.closest === "function" ? e.target.closest(selector) : null;
         if (!target) return;
@@ -758,27 +844,39 @@
     }
 
     function init() {
-      const raw = document.getElementById("reactome-data").textContent;
-      const loaded = parseEmbeddedPayload(raw);
+      dom = {
+        rawData: document.getElementById("reactome-data"),
+        statTotalPathways: document.getElementById("stat-total-pathways"),
+        statTopPathway: document.getElementById("stat-top-pathway"),
+        statTopFdr: document.getElementById("stat-top-fdr"),
+        statToken: document.getElementById("stat-token"),
+        statEntities: document.getElementById("stat-entities"),
+        barChart: document.getElementById("bar-chart-container"),
+        distributionChart: document.getElementById("distribution-chart-container"),
+        tableBody: document.getElementById("table-body"),
+        searchInput: document.getElementById("search-input"),
+        fdrFilter: document.getElementById("fdr-filter"),
+        highlightChips: document.getElementById("highlight-chips-container"),
+        activeGeneBanner: document.getElementById("active-gene-banner"),
+        activeGeneName: document.getElementById("active-gene-name"),
+        activeGeneCount: document.getElementById("active-gene-count"),
+        pathwaysTableCard: document.getElementById("pathways-table-card"),
+        diagramViewport: document.getElementById("diagram-viewport"),
+        diagramStage: document.getElementById("diagram-stage"),
+        zoomLevelBadge: document.getElementById("zoom-level-badge"),
+        fullscreenExitBtn: document.getElementById("fullscreen-exit-btn"),
+        fullscreenBtn: document.getElementById("fullscreen-btn"),
+      };
+
+      const loaded = parseEmbeddedPayload(dom.rawData.textContent);
       analysisData = loaded.data;
       pathwaysList = loaded.pathways;
-      indexPathways(pathwaysList);
-      candidateIdentifiers = collectCandidateIdentifiers();
+      indexPathways(pathwaysList, Array.isArray(analysisData.identifiers));
 
-      let savedTheme = null;
-      try {
-        savedTheme = localStorage.getItem("reactome_theme");
-      } catch (_e) {
-        // Storage unavailable (e.g., restricted file:// or sandboxed iframe)
-      }
-      if (savedTheme === "dark" || savedTheme === "light") {
-        applyTheme(savedTheme);
-      } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
-        applyTheme("dark");
-      }
+      initThemeControls();
 
-      bindDelegatedClick("bar-chart-container", ".bar-group", "data-pathway-name", filterByPathwayName);
-      bindDelegatedClick("highlight-chips-container", ".gene-chip", "data-gene", filterByCandidateEntity);
+      bindDelegatedClick(dom.barChart, ".bar-group", "data-pathway-name", filterByPathwayName);
+      bindDelegatedClick(dom.highlightChips, ".gene-chip", "data-gene", filterByCandidateEntity);
 
       populateSummary();
       renderBarChart();
@@ -788,64 +886,127 @@
       renderGeneChips();
 
       window.addEventListener("keydown", (e) => {
-        const viewport = document.getElementById("diagram-viewport");
-        if (e.key === "Escape" && viewport.classList.contains("fullscreen")) {
+        if (e.key === "Escape" && dom.diagramViewport.classList.contains("fullscreen")) {
           toggleFullscreen();
         }
       });
     }
 
-    function toggleTheme() {
-      const current = document.documentElement.getAttribute("data-theme") || "light";
-      setTheme(current === "light" ? "dark" : "light");
+    function normalizeThemePreference(value) {
+      return Object.prototype.hasOwnProperty.call(THEME_BUTTON_IDS, value) ? value : "system";
     }
 
-    function applyTheme(theme) {
-      document.documentElement.setAttribute("data-theme", theme);
+    function resolveEffectiveTheme(mode) {
+      if (mode === "light" || mode === "dark") return mode;
+      return (systemThemeMedia && systemThemeMedia.matches) ? "dark" : "light";
+    }
+
+    function applyEffectiveTheme(effective) {
+      if (document.documentElement.getAttribute("data-theme") === effective) {
+        return false;
+      }
+      document.documentElement.setAttribute("data-theme", effective);
+      return true;
+    }
+
+    function updateThemeButtons(preference) {
+      for (const { mode, btn } of themeButtons) {
+        const isSelected = mode === preference;
+        btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
+        if (isSelected) {
+          btn.classList.add("active");
+        } else {
+          btn.classList.remove("active");
+        }
+      }
+    }
+
+    function setTheme(preference) {
+      const mode = normalizeThemePreference(preference);
+      currentThemePreference = mode;
+      document.documentElement.setAttribute("data-theme-preference", mode);
       try {
-        localStorage.setItem("reactome_theme", theme);
+        localStorage.setItem(THEME_STORAGE_KEY, mode);
       } catch (_e) {
         // Storage unavailable (e.g., restricted file:// or sandboxed iframe)
       }
-      const state = theme === "dark" ? THEME_BUTTON_STATE.dark : THEME_BUTTON_STATE.light;
-      document.getElementById("theme-text").textContent = state.label;
-      document.getElementById("theme-icon").innerHTML = state.iconSvg;
+      updateThemeButtons(mode);
+      if (applyEffectiveTheme(resolveEffectiveTheme(mode))) {
+        renderBarChart();
+        renderDistributionPanel();
+      }
     }
 
-    function setTheme(theme) {
-      applyTheme(theme);
-      renderBarChart();
-      renderDistributionPanel();
+    function initThemeControls() {
+      themeButtons = Object.entries(THEME_BUTTON_IDS).map(([mode, btnId]) => ({
+        mode,
+        btn: document.getElementById(btnId),
+      }));
+
+      // Reuse the preference already resolved by the anti-FOUC <head> script to avoid duplicate storage/media reads.
+      const headPref = document.documentElement.getAttribute("data-theme-preference");
+      if (Object.prototype.hasOwnProperty.call(THEME_BUTTON_IDS, headPref)) {
+        currentThemePreference = headPref;
+      } else {
+        let saved = null;
+        try {
+          saved = localStorage.getItem(THEME_STORAGE_KEY);
+        } catch (_e) {
+          // Storage unavailable (e.g., restricted file:// or sandboxed iframe)
+        }
+        currentThemePreference = normalizeThemePreference(saved);
+        document.documentElement.setAttribute("data-theme-preference", currentThemePreference);
+        document.documentElement.setAttribute("data-theme", resolveEffectiveTheme(currentThemePreference));
+      }
+
+      updateThemeButtons(currentThemePreference);
+      for (const { mode, btn } of themeButtons) {
+        btn.addEventListener("click", () => setTheme(mode));
+      }
+
+      if (!systemThemeMedia) return;
+      const onSystemThemeChange = (e) => {
+        if (currentThemePreference !== "system") return;
+        const isDark = (e && typeof e.matches === "boolean") ? e.matches : systemThemeMedia.matches;
+        if (applyEffectiveTheme(isDark ? "dark" : "light")) {
+          renderBarChart();
+          renderDistributionPanel();
+        }
+      };
+      if (typeof systemThemeMedia.addEventListener === "function") {
+        systemThemeMedia.addEventListener("change", onSystemThemeChange);
+      } else if (typeof systemThemeMedia.addListener === "function") {
+        systemThemeMedia.addListener(onSystemThemeChange);
+      }
     }
 
     function populateSummary() {
-      document.getElementById("stat-total-pathways").textContent = pathwaysList.length;
+      dom.statTotalPathways.textContent = pathwaysList.length;
 
       if (top10Pathways.length > 0) {
         const top = top10Pathways[0];
-        document.getElementById("stat-top-pathway").textContent = top.name || top.stId || "-";
+        dom.statTopPathway.textContent = top.name || top.stId || "-";
         const topFdr = entityNum(top, "fdr");
-        document.getElementById("stat-top-fdr").textContent = "FDR: " + (topFdr !== null ? topFdr.toExponential(3) : "N/A");
+        dom.statTopFdr.textContent = "FDR: " + (topFdr !== null ? topFdr.toExponential(3) : "N/A");
       }
 
       const summary = getSummary();
       const token = summary.token ? String(summary.token) : "N/A";
-      const tokenElem = document.getElementById("stat-token");
-      tokenElem.textContent = token.length > 16 ? token.substring(0, 16) + "..." : token;
-      tokenElem.title = token;
+      dom.statToken.textContent = token.length > 16 ? token.substring(0, 16) + "..." : token;
+      dom.statToken.title = token;
 
       const identifiersCount = Array.isArray(analysisData.identifiers) ? analysisData.identifiers.length : "N/A";
-      document.getElementById("stat-entities").textContent = identifiersCount;
+      dom.statEntities.textContent = identifiersCount;
     }
 
     function renderBarChart() {
-      const container = document.getElementById("bar-chart-container");
+      const container = dom.barChart;
       if (top10Pathways.length === 0) {
         container.innerHTML = '<div style="color: var(--text-muted); padding: 2rem;">No enriched pathway data available to chart.</div>';
         return;
       }
 
-      const scores = top10Pathways.map(p => {
+      const scores = top10Pathways.map((p) => {
         const fdrVal = entityNum(p, "fdr");
         // Clamp FDR at 1e-15 so fdr === 0 plots cleanly instead of yielding Infinity.
         return fdrVal !== null ? -Math.log10(Math.max(fdrVal, 1e-15)) : 0.0;
@@ -881,7 +1042,6 @@
     }
 
     function renderDistributionPanel() {
-      const container = document.getElementById("distribution-chart-container");
       const summary = getSummary();
       const total = pathwaysList.length;
       const sigPercent = total > 0 ? Math.round((significantCount / total) * 100) : 0;
@@ -891,7 +1051,7 @@
       const circ = 2 * Math.PI * radius;
       const offset = circ - (sigPercent / 100) * circ;
 
-      container.innerHTML = `
+      dom.distributionChart.innerHTML = `
         <div style="display: flex; align-items: center; justify-content: space-around; width: 100%; padding: 0.5rem 0;">
           <svg width="120" height="120" viewBox="0 0 120 120">
             <circle cx="60" cy="60" r="${radius}" stroke="${palette.track}" stroke-width="12" fill="none" />
@@ -959,9 +1119,8 @@
     }
 
     function renderTable() {
-      const tbody = document.getElementById("table-body");
-      const searchVal = (document.getElementById("search-input").value || "").toLowerCase();
-      const fdrMax = parseFloat(document.getElementById("fdr-filter").value || "1.0");
+      const searchVal = (dom.searchInput.value || "").toLowerCase();
+      const fdrMax = parseFloat(dom.fdrFilter.value || "1.0");
       const activeGeneLower = activeSelectedGene ? activeSelectedGene.toLowerCase() : null;
 
       const rows = [];
@@ -978,10 +1137,10 @@
       }
 
       if (activeGeneLower !== null) {
-        document.getElementById("active-gene-count").textContent = rows.length;
+        dom.activeGeneCount.textContent = rows.length;
       }
 
-      tbody.innerHTML = rows.length > 0
+      dom.tableBody.innerHTML = rows.length > 0
         ? rows.join("")
         : '<tr><td colspan="7" style="text-align: center; color: var(--text-muted); padding: 2rem;">No matching pathways found for current filters.</td></tr>';
     }
@@ -990,10 +1149,24 @@
       renderTable();
     }
 
+    function onSearchInput() {
+      if (typeof setTimeout !== "function") {
+        renderTable();
+        return;
+      }
+      if (searchDebounceTimer !== null) {
+        clearTimeout(searchDebounceTimer);
+      }
+      searchDebounceTimer = setTimeout(() => {
+        searchDebounceTimer = null;
+        renderTable();
+      }, SEARCH_DEBOUNCE_MS);
+    }
+
     function filterByPathwayName(pathwayName) {
-      document.getElementById("search-input").value = pathwayName;
+      dom.searchInput.value = pathwayName;
       renderTable();
-      document.getElementById("pathways-table-card").scrollIntoView({ behavior: "smooth" });
+      dom.pathwaysTableCard.scrollIntoView({ behavior: "smooth" });
     }
 
     function sortTable(colIdx) {
@@ -1021,10 +1194,21 @@
       renderTable();
     }
 
+    function schedulePanTransform() {
+      if (typeof requestAnimationFrame !== "function") {
+        applyTransform();
+        return;
+      }
+      if (panRafPending) return;
+      panRafPending = true;
+      requestAnimationFrame(() => {
+        panRafPending = false;
+        applyTransform();
+      });
+    }
+
     function initDiagramInteractions() {
-      const viewport = document.getElementById("diagram-viewport");
-      diagramStage = document.getElementById("diagram-stage");
-      zoomLevelBadge = document.getElementById("zoom-level-badge");
+      const viewport = dom.diagramViewport;
 
       viewport.addEventListener("mousedown", (e) => {
         if (e.target && (e.target.id === "fullscreen-exit-btn" || e.target.classList.contains("btn"))) return;
@@ -1038,7 +1222,7 @@
         if (!isDragging) return;
         panX = e.clientX - startX;
         panY = e.clientY - startY;
-        applyTransform(false);
+        schedulePanTransform();
       });
 
       window.addEventListener("mouseup", () => {
@@ -1049,31 +1233,31 @@
 
       viewport.addEventListener("wheel", (e) => {
         e.preventDefault();
-        const delta = e.deltaY < 0 ? 0.15 : -0.15;
+        const delta = e.deltaY < 0 ? WHEEL_ZOOM_STEP : -WHEEL_ZOOM_STEP;
         setZoom(zoomLevel + delta);
       }, { passive: false });
     }
 
-    function applyTransform(updateZoomBadge = true) {
-      const stage = diagramStage || document.getElementById("diagram-stage");
-      stage.style.transform = `translate(${panX}px, ${panY}px) scale(${zoomLevel})`;
-      if (updateZoomBadge) {
-        const badge = zoomLevelBadge || document.getElementById("zoom-level-badge");
-        badge.textContent = Math.round(zoomLevel * 100) + "%";
-      }
+    function applyTransform() {
+      dom.diagramStage.style.transform = `translate(${panX}px, ${panY}px) scale(${zoomLevel})`;
+    }
+
+    function updateZoomBadge() {
+      dom.zoomLevelBadge.textContent = Math.round(zoomLevel * 100) + "%";
     }
 
     function setZoom(val) {
-      zoomLevel = Math.max(0.2, Math.min(val, 5.0));
+      zoomLevel = Math.max(MIN_ZOOM, Math.min(val, MAX_ZOOM));
       applyTransform();
+      updateZoomBadge();
     }
 
     function zoomIn() {
-      setZoom(zoomLevel + 0.25);
+      setZoom(zoomLevel + BUTTON_ZOOM_STEP);
     }
 
     function zoomOut() {
-      setZoom(zoomLevel - 0.25);
+      setZoom(zoomLevel - BUTTON_ZOOM_STEP);
     }
 
     function resetZoom() {
@@ -1081,27 +1265,26 @@
       panX = 0;
       panY = 0;
       applyTransform();
+      updateZoomBadge();
     }
 
     function toggleFullscreen() {
-      const viewport = document.getElementById("diagram-viewport");
-      const exitBtn = document.getElementById("fullscreen-exit-btn");
-      const fsBtn = document.getElementById("fullscreen-btn");
+      const viewport = dom.diagramViewport;
       const entering = !viewport.classList.contains("fullscreen");
       if (entering) {
         viewport.classList.add("fullscreen");
-        exitBtn.style.display = "inline-flex";
-        fsBtn.textContent = "Exit Fullscreen";
+        dom.fullscreenExitBtn.style.display = "inline-flex";
+        dom.fullscreenBtn.textContent = "Exit Fullscreen";
       } else {
         viewport.classList.remove("fullscreen");
-        exitBtn.style.display = "none";
-        fsBtn.textContent = "Fullscreen";
+        dom.fullscreenExitBtn.style.display = "none";
+        dom.fullscreenBtn.textContent = "Fullscreen";
       }
       resetZoom();
     }
 
     function renderGeneChips() {
-      const container = document.getElementById("highlight-chips-container");
+      const container = dom.highlightChips;
       if (candidateIdentifiers.length === 0) {
         container.style.display = "none";
         container.innerHTML = "";
@@ -1109,24 +1292,41 @@
       }
 
       container.style.display = "flex";
-      const chipsHtml = candidateIdentifiers.map(id => `
-        <span class="gene-chip ${activeSelectedGene === id ? 'active' : ''}" data-gene="${escapeHtml(id)}">
-          <span>${escapeHtml(id)}</span>
-        </span>
-      `).join("");
+      const chipsHtml = candidateIdentifiers.map((id) => {
+        const escaped = escapeHtml(id);
+        return `
+          <span class="gene-chip ${activeSelectedGene === id ? "active" : ""}" data-gene="${escaped}">
+            <span>${escaped}</span>
+          </span>
+        `;
+      }).join("");
 
       container.innerHTML = '<span style="font-size: 0.8rem; font-weight: 600; color: var(--text-secondary);">Candidate Entities (Click to filter):</span>' + chipsHtml;
     }
 
+    function updateActiveGeneChipClasses() {
+      const container = dom.highlightChips;
+      if (typeof container.querySelectorAll !== "function") {
+        renderGeneChips();
+        return;
+      }
+      for (const chip of container.querySelectorAll(".gene-chip")) {
+        if (chip.getAttribute("data-gene") === activeSelectedGene) {
+          chip.classList.add("active");
+        } else {
+          chip.classList.remove("active");
+        }
+      }
+    }
+
     function setActiveGeneFilter(geneName) {
       activeSelectedGene = geneName;
-      renderGeneChips();
-      const banner = document.getElementById("active-gene-banner");
+      updateActiveGeneChipClasses();
       if (geneName !== null) {
-        document.getElementById("active-gene-name").textContent = geneName;
-        banner.style.display = "flex";
+        dom.activeGeneName.textContent = geneName;
+        dom.activeGeneBanner.style.display = "flex";
       } else {
-        banner.style.display = "none";
+        dom.activeGeneBanner.style.display = "none";
       }
       renderTable();
     }
@@ -1137,11 +1337,7 @@
         return;
       }
       setActiveGeneFilter(geneName);
-      document.getElementById("pathways-table-card").scrollIntoView({ behavior: "smooth" });
-    }
-
-    function clearActiveGeneFilter() {
-      setActiveGeneFilter(null);
+      dom.pathwaysTableCard.scrollIntoView({ behavior: "smooth" });
     }
 
     window.addEventListener("DOMContentLoaded", init);

@@ -23,7 +23,10 @@ ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
 
 _DANGEROUS_SVG_TAGS = frozenset({"script", "foreignobject", "iframe", "object", "embed"})
 _URI_ATTRS = frozenset({"href", "src", "action", "formaction"})
-_UNSAFE_URI_RE = re.compile(r"^\s*(?:javascript|vbscript|data\s*:\s*text/html)\s*:", re.IGNORECASE)
+_UNSAFE_URI_RE = re.compile(
+    r"^\s*(?:(?:javascript|vbscript)\s*:|data\s*:\s*(?:text/html|image/svg\+xml|application/xhtml\+xml))",
+    re.IGNORECASE,
+)
 _UNSAFE_STYLE_RE = re.compile(r"(?:javascript\s*:|expression\s*\()", re.IGNORECASE)
 _CONTROL_OR_SPACE_RE = re.compile(r"[\x00-\x20]+")
 # Strip only an anchored XML declaration so expat processes UTF-8 input without regex backtracking.

@@ -370,6 +370,30 @@ def test_dashboard_sanitizes_svg_comments_uppercase_and_xss(tmp_path: pathlib.Pa
     assert "<rect" in decoded_svg
 
 
+def test_dashboard_sanitizes_svg_data_html_and_svg_uri_bypasses(tmp_path: pathlib.Path) -> None:
+    svg_file = tmp_path / "data_uri_xss.svg"
+    svg_file.write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'
+        '<a href="data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg=="><rect width="10" height="10"/></a>'
+        '<a xlink:href="d&#9;a&#10;ta:text/html,&lt;script&gt;alert(2)&lt;/script&gt;"><rect width="10" height="10"/></a>'
+        '<image href="data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMyk+PC9zdmc+"/>'
+        '<image href="data:image/png;base64,iVBORw0KGgo="/>'
+        '<a href="https://reactome.org"><text>Safe</text></a>'
+        "</svg>",
+        encoding="utf-8",
+    )
+
+    html_out = dashboard_template.generate_dashboard_html({"pathways": []}, diagram_path=str(svg_file))
+    img_match = re.search(r'<img id="diagram-view"[^>]+src="data:image/svg\+xml;base64,([^"]+)"', html_out)
+    assert img_match is not None
+
+    decoded_svg = base64.b64decode(img_match.group(1)).decode("utf-8")
+    assert "data:text/html" not in decoded_svg.lower()
+    assert "data:image/svg+xml" not in decoded_svg.lower()
+    assert "data:image/png;base64,iVBORw0KGgo=" in decoded_svg
+    assert 'href="https://reactome.org"' in decoded_svg
+
+
 @pytest.mark.parametrize(
     "bad_svg",
     [

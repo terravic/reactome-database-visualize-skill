@@ -124,7 +124,7 @@ uv run reactome_database/scripts/reactome_analysis.py search \
 ```
 
 ### 4. Generating Interactive Web UI Dashboard
-Generate a standalone HTML dashboard with light/dark theme toggles, statistical charts, sortable pathways tables, and embedded diagrams:
+Generate a standalone HTML dashboard with Light/Dark/System theme controls, statistical charts, sortable pathways tables, and embedded diagrams:
 ```bash
 uv run reactome_database/scripts/reactome_analysis.py dashboard \
   --input /tmp/enrichment.json \

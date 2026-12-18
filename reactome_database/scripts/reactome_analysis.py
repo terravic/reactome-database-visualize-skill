@@ -20,6 +20,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import secrets
 import stat
 import string
@@ -64,7 +65,9 @@ _DEFAULT_PAGE_SIZE = 20
 _DEFAULT_PAGE = 1
 LARGE_FILE_THRESHOLD = 100_000
 EULA_LICENSE_FILE = ".licenses/reactome_database_LICENSE.txt"
-_FILENAME_SANITIZE = str.maketrans({"\r": "", "\n": "", '"': "_"})
+_FILENAME_SANITIZE = str.maketrans({"\r": "", "\n": "", '"': "_", "\\": "_"})
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_ASCII_INT_RE = re.compile(r"^-?[0-9]+$")
 _PATH_FORMATTER = string.Formatter()
 
 EULA_NOTICE = (
@@ -108,27 +111,45 @@ def _write_bytes_atomic(dest: pathlib.Path, data: bytes) -> None:
         ) as tmp:
             tmp_path = tmp.name
             tmp.write(data)
-        os.replace(tmp_path, dest)
+        try:
+            os.replace(tmp_path, dest)
+        except PermissionError as err:
+            # Windows raises PermissionError instead of IsADirectoryError when replacing a directory.
+            if dest.is_dir():
+                raise IsADirectoryError(str(dest)) from err
+            raise
         replaced = True
-    except IsADirectoryError as err:
-        raise ValueError(f"--output path is a directory: {dest}") from err
     finally:
         if not replaced and tmp_path:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
 
 
-def _license_fallback_path() -> pathlib.Path:
-    cache_base = os.environ.get("XDG_CACHE_HOME")
-    root = pathlib.Path(cache_base).expanduser() if cache_base else (pathlib.Path.home() / ".cache")
+def _license_fallback_path() -> pathlib.Path | None:
+    cache_base = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if cache_base:
+        root = pathlib.Path(cache_base).expanduser()
+    else:
+        try:
+            root = pathlib.Path.home() / ".cache"
+        except RuntimeError:
+            return None
     return root / "reactome-database-visualize-skill" / "reactome_database_LICENSE.txt"
+
+
+def _is_existing_file(path: pathlib.Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
 
 
 def _check_and_record_license() -> None:
     """Verify licensing agreement file exists or display notice and record it."""
     cwd_license = pathlib.Path.cwd() / EULA_LICENSE_FILE
     fallback_license = _license_fallback_path()
-    if cwd_license.exists() or fallback_license.exists():
+    candidates = [cwd_license] + ([fallback_license] if fallback_license is not None else [])
+    if any(_is_existing_file(candidate) for candidate in candidates):
         return
 
     print(EULA_NOTICE, file=sys.stderr)
@@ -137,7 +158,7 @@ def _check_and_record_license() -> None:
         f"Terms acknowledged at: {datetime.datetime.now(datetime.timezone.utc).isoformat()}\n"
     ).encode("utf-8")
     last_err: OSError | None = None
-    for candidate in (cwd_license, fallback_license):
+    for candidate in candidates:
         try:
             _write_bytes_atomic(candidate, payload_bytes)
             return
@@ -204,21 +225,27 @@ def _summarize_result(data: typing.Any, max_items: int = 10) -> typing.Any:
         return data[:max_items] if len(data) > max_items else data
     if not isinstance(data, dict):
         return data
+    out = dict(data)
+    truncated = False
     for key in ("pathways", "identifiers", "results"):
         items = data.get(key)
-        if not isinstance(items, list):
-            continue
-        if len(items) > max_items:
-            return {**data, key: items[:max_items], "_truncated": True}
-        return data
+        if isinstance(items, list) and len(items) > max_items:
+            out[key] = items[:max_items]
+            truncated = True
+    if truncated:
+        out["_truncated"] = True
+        return out
     return data
 
 
 def _resolve_output_path(output_path: str) -> pathlib.Path:
     """Validate and expand target output file path."""
-    if not output_path or not str(output_path).strip():
+    raw = "" if output_path is None else str(output_path)
+    if not raw.strip():
         raise ValueError("--output path must not be empty or whitespace-only.")
-    dest = pathlib.Path(output_path).expanduser()
+    if raw.endswith(("/", "\\")):
+        raise ValueError(f"--output path is a directory: {output_path}")
+    dest = pathlib.Path(raw).expanduser()
     if dest.is_dir():
         raise ValueError(f"--output path is a directory: {output_path}")
     return dest
@@ -227,7 +254,10 @@ def _resolve_output_path(output_path: str) -> pathlib.Path:
 def _write_output(content: bytes | str, dest: pathlib.Path) -> None:
     """Write data atomically to destination output file and warn if file is large."""
     data_bytes = content if isinstance(content, bytes) else content.encode("utf-8")
-    _write_bytes_atomic(dest, data_bytes)
+    try:
+        _write_bytes_atomic(dest, data_bytes)
+    except IsADirectoryError as err:
+        raise ValueError(f"--output path is a directory: {dest}") from err
     if len(data_bytes) > LARGE_FILE_THRESHOLD:
         print(
             "WARNING: Large output file. Do NOT read the full file into context. "
@@ -249,12 +279,23 @@ def _read_utf8_file(raw_path: str | None, flag: str) -> str:
             return fh.read()
     except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as err:
         raise ValueError(f"{flag} not found or is not a regular file: {raw_path}") from err
+    except PermissionError as err:
+        # Windows raises PermissionError instead of IsADirectoryError when opening a directory.
+        if path.is_dir():
+            raise ValueError(f"{flag} not found or is not a regular file: {raw_path}") from err
+        raise
+    except UnicodeDecodeError as err:
+        raise ValueError(f"{flag} is not valid UTF-8 ({raw_path}): {err}") from err
+
+
+def _reject_json_constant(token: str) -> typing.NoReturn:
+    raise ValueError(f"Non-standard JSON constant not allowed: {token}")
 
 
 def _parse_json_input(text: str, cmd_name: str) -> typing.Any:
     try:
-        return json.loads(text)
-    except json.JSONDecodeError as err:
+        return json.loads(text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as err:
         raise ValueError(f"Invalid JSON input for '{cmd_name}': {err}") from err
 
 
@@ -286,10 +327,11 @@ def _build_multipart_payload(
     text_content: str,
     filename: str,
     content_type: str,
+    default_filename: str = "identifiers.txt",
 ) -> tuple[bytes, dict[str, str]]:
     """Construct multipart/form-data payload with a unique boundary."""
     boundary = f"----ReactomeBoundary{secrets.token_hex(16)}"
-    safe_filename = filename.translate(_FILENAME_SANITIZE) or "identifiers.txt"
+    safe_filename = _CONTROL_CHAR_RE.sub("", filename.translate(_FILENAME_SANITIZE)).strip() or default_filename
     preamble = (
         f"--{boundary}\r\n"
         f'Content-Disposition: form-data; name="file"; filename="{safe_filename}"\r\n'
@@ -319,6 +361,8 @@ def _build_query_params(cmd_spec: dict[str, typing.Any], args: argparse.Namespac
         val = getattr(args, flag_attr, None)
         if val is None:
             continue
+        if flag_attr == "query" and not str(val).strip():
+            raise ValueError("--query must not be empty or whitespace-only.")
         params[query_key] = str(val).lower() if isinstance(val, bool) else str(val)
 
     return params
@@ -371,10 +415,25 @@ def _read_url_input(args: argparse.Namespace) -> str:
     if raw_url is None:
         raise ValueError("Input required: provide --url with an http:// or https:// URL.")
     url_str = str(raw_url).strip()
-    parsed_url = urllib.parse.urlparse(url_str)
-    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+    if not url_str or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url_str):
+        raise ValueError(f"Invalid URL (must not contain whitespace or control characters): {raw_url!r}")
+    try:
+        parsed_url = urllib.parse.urlparse(url_str)
+        _ = parsed_url.port
+    except ValueError as err:
+        raise ValueError(f"Invalid URL: {raw_url!r} ({err})") from err
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
         raise ValueError(f"Invalid URL (must start with http:// or https://): {raw_url!r}")
     return url_str
+
+
+def _parse_json_object_input(text: str, cmd_name: str) -> dict[str, typing.Any]:
+    parsed = _parse_json_input(text, cmd_name)
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"Invalid JSON input for '{cmd_name}': expected a JSON object, got {type(parsed).__name__}."
+        )
+    return parsed
 
 
 def _build_request_body(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> _RequestBody:
@@ -388,19 +447,20 @@ def _build_request_body(cmd_spec: dict[str, typing.Any], args: argparse.Namespac
         is_json_form = bool(cmd_spec.get("multipart_json", False))
         text_content = _read_input_text(args, normalize_commas=not is_json_form)
         if is_json_form:
-            _parse_json_input(text_content, cmd_spec["name"])
+            _parse_json_object_input(text_content, cmd_spec["name"])
             default_filename, content_type = "analysis.json", "application/json"
         else:
             default_filename, content_type = "identifiers.txt", "text/plain"
         file_arg = getattr(args, "file", None)
-        filename = pathlib.Path(file_arg).name if file_arg else default_filename
-        body, form_headers = _build_multipart_payload(text_content, filename, content_type)
+        cleaned_file = str(file_arg).strip() if file_arg else ""
+        filename = pathlib.Path(cleaned_file).name if cleaned_file else default_filename
+        body, form_headers = _build_multipart_payload(text_content, filename, content_type, default_filename)
         return _RequestBody(data=body, headers=form_headers)
     if input_type == "url":
         return _RequestBody(data=_read_url_input(args).encode("utf-8"), headers={"Content-Type": "text/plain"})
     if input_type == "json_body":
         text_content = _read_input_text(args, normalize_commas=False)
-        return _RequestBody(json_body=_parse_json_input(text_content, cmd_spec["name"]))
+        return _RequestBody(json_body=_parse_json_object_input(text_content, cmd_spec["name"]))
     raise ValueError(f"Unknown input_type {input_type!r} for command '{cmd_spec['name']}'.")
 
 
@@ -415,7 +475,7 @@ def _build_json_payload(
         return {cmd_spec.get("wrap_key", "result"): resp.text.strip()}
     if handler == "page_wrap":
         raw_text = resp.text.strip()
-        return {"page": int(raw_text) if (raw_text.isascii() and raw_text.isdigit()) else raw_text}
+        return {"page": int(raw_text) if _ASCII_INT_RE.match(raw_text) else raw_text}
     if handler == "json":
         try:
             payload = resp.json()
@@ -454,6 +514,16 @@ def _write_response(
     _write_output(json.dumps(payload, indent=2), dest)
 
 
+def _resolve_user_agent() -> str:
+    raw = os.environ.get("POLITE_HTTP_USER_AGENT")
+    if raw is None or raw == "":
+        return _DEFAULT_USER_AGENT
+    ua = raw.strip()
+    if not ua or _CONTROL_CHAR_RE.search(ua):
+        raise ValueError("POLITE_HTTP_USER_AGENT must be a non-empty string without control characters.")
+    return ua
+
+
 def _dispatch(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> None:
     """Dynamic dispatcher executing HTTP request or local tool based on command specification."""
     dest = _resolve_output_path(args.output)
@@ -472,6 +542,7 @@ def _dispatch(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> None
     req_body = _build_request_body(cmd_spec, args)
     if req_body.headers:
         headers.update(req_body.headers)
+    user_agent = _resolve_user_agent()
 
     # Record license acknowledgement only after input validation and never for offline dashboard runs.
     _check_and_record_license()
@@ -486,7 +557,7 @@ def _dispatch(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> None
     client = polite_http.HttpClient(
         base_url=_BASE_URLS[base],
         qps=_DEFAULT_QPS,
-        user_agent=os.environ.get("POLITE_HTTP_USER_AGENT") or _DEFAULT_USER_AGENT,
+        user_agent=user_agent,
         timeout=_DEFAULT_TIMEOUT,
         max_retries=_DEFAULT_MAX_RETRIES,
     )

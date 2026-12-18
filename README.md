@@ -51,7 +51,7 @@ uv run reactome_database/scripts/reactome_analysis.py dashboard \
   --diagram output/pathway_diagram.svg \
   --output output/dashboard.html
 ```
-**What this gives you**: An interactive web page with statistical bar charts, a searchable pathways table, a dark and light mode toggle, and an interactive pan and zoom vector pathway diagram that remains sharp at any magnification.
+**What this gives you**: An interactive web page with statistical bar charts, a searchable pathways table, a Light/Dark/System theme selector, and an interactive pan and zoom vector pathway diagram that remains sharp at any magnification.
 
 ### Using This Skill with AI Assistant Prompts
 
@@ -82,7 +82,7 @@ Non-technical users do not need to run terminal commands manually. When this ski
 - **Analysis Token Management**: Retrieve cached 7-day analysis results, filter by species, download CSV and JSON reports, or inspect unmapped identifiers.
 - **Biological Hierarchy Tracing**: Navigate parent-child pathway trees, reaction mechanisms, catalyst and participant entities, and macromolecular complexes.
 - **Diagram Visualization**: Render publication-ready pathway diagrams in PNG, SVG, JPG, or GIF formats with highlighted candidate hit entities.
-- **Interactive Web UI Dashboard**: Generate self-contained, responsive HTML dashboards featuring dark and light mode toggles, statistical charts, sortable data tables, and embedded diagram viewers.
+- **Interactive Web UI Dashboard**: Generate self-contained, responsive HTML dashboards featuring Light/Dark/System theme controls, statistical charts, sortable data tables, and embedded diagram viewers.
 - **Polite Rate Limiting**: Built-in 1 QPS client rate limiting with exponential backoff and retry mechanisms to respect Reactome public infrastructure.
 
 ---

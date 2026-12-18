@@ -138,6 +138,7 @@ const sandbox = {
   __elements: elements,
   __docAttrs: docAttrs,
   __storageMap: storageMap,
+  __winListeners: winListeners,
   __triggerMediaChange: (nextMatches) => {
     mediaMatches = Boolean(nextMatches);
     mediaListeners.forEach((fn) => fn({ matches: mediaMatches }));
@@ -186,12 +187,16 @@ class FakeHttpClient:
 
     calls: list[dict[str, object]] = []
     init_kwargs: list[dict[str, object]] = []
+    closed_count: int = 0
     next_response: FakeResponse = FakeResponse(json_data={"ok": True})
 
     def __init__(self, base_url: str, qps: float, **kwargs: object) -> None:
         self.base_url = base_url
         self.qps = qps
         FakeHttpClient.init_kwargs.append({"base_url": base_url, "qps": qps, **kwargs})
+
+    def close(self) -> None:
+        FakeHttpClient.closed_count += 1
 
     def fetch(
         self,
@@ -234,10 +239,12 @@ def isolate_env_and_http(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg_cache"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
 
     FakeHttpClient.calls = []
     FakeHttpClient.init_kwargs = []
+    FakeHttpClient.closed_count = 0
     FakeHttpClient.next_response = FakeResponse(json_data={"ok": True})
     fake_mod = types.SimpleNamespace(HttpClient=FakeHttpClient)
     monkeypatch.setattr(reactome_analysis, "polite_http", fake_mod)
@@ -301,6 +308,7 @@ def _run_dashboard_js(
         text=True,
         capture_output=True,
         check=True,
+        timeout=30,
     )
     return json.loads(proc.stdout)
 
@@ -1098,6 +1106,7 @@ def test_cp1252_stdio_handles_unicode_errors_without_encode_crash(tmp_path: path
         env=env,
         cwd=str(tmp_path),
         capture_output=True,
+        timeout=30,
     )
     assert proc.returncode == 1
     stderr_text = proc.stderr.decode("utf-8", errors="replace")
@@ -1127,6 +1136,19 @@ def test_offline_dashboard_and_api_license_in_readonly_cwd(
     try:
         monkeypatch.chdir(ro_dir)
 
+        # On Windows or root CI containers, chmod may not block directory creation; simulate read-only CWD if needed.
+        is_effectively_ro = True
+        if os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0:
+            is_effectively_ro = False
+            orig_write_atomic = reactome_analysis._write_bytes_atomic
+
+            def _deny_ro_dir(dest: pathlib.Path, data: bytes) -> None:
+                if dest.is_relative_to(ro_dir):
+                    raise PermissionError("simulated read-only CWD")
+                orig_write_atomic(dest, data)
+
+            monkeypatch.setattr(reactome_analysis, "_write_bytes_atomic", _deny_ro_dir)
+
         # Offline dashboard must NOT touch .licenses/ or emit EULA/warnings.
         _run_cli(["dashboard", "--input", str(sample_json), "--output", str(out_dir / "dash.html")])
         captured = capsys.readouterr()
@@ -1144,6 +1166,7 @@ def test_offline_dashboard_and_api_license_in_readonly_cwd(
 
         fallback_file = pathlib.Path(os.environ["XDG_CACHE_HOME"]) / "reactome-database-visualize-skill" / "reactome_database_LICENSE.txt"
         assert fallback_file.is_file()
+        assert is_effectively_ro or not (ro_dir / ".licenses" / "reactome_database_LICENSE.txt").exists()
 
         # Second invocation sees cached acknowledgement and emits nothing.
         _run_cli(["db-name", "--output", str(out_dir / "db2.json")])
@@ -1152,3 +1175,206 @@ def test_offline_dashboard_and_api_license_in_readonly_cwd(
         assert captured2.err == ""
     finally:
         ro_dir.chmod(stat.S_IRWXU)
+
+
+# ==============================================================================
+# 10. P1/P2 Boundary, Cross-Platform, JSON NaN, License & Dashboard State Tests
+# ==============================================================================
+
+
+def test_windows_permission_error_on_directory_paths_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    target_dir = tmp_path / "a_dir"
+    target_dir.mkdir()
+    orig_open = open
+    orig_replace = os.replace
+
+    def _win_open(file: object, *args: object, **kwargs: object) -> object:
+        if pathlib.Path(str(file)) == target_dir:
+            raise PermissionError(13, "Permission denied", str(file))
+        return orig_open(file, *args, **kwargs)  # type: ignore[arg-type]
+
+    def _win_replace(src: object, dst: object) -> None:
+        if pathlib.Path(str(dst)) == target_dir:
+            raise PermissionError(5, "Access is denied", str(dst))
+        orig_replace(src, dst)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("builtins.open", _win_open)
+    monkeypatch.setattr(os, "replace", _win_replace)
+
+    with pytest.raises(ValueError, match="--input not found"):
+        reactome_analysis._read_utf8_file(str(target_dir), "--input")
+
+    with pytest.raises(ValueError, match="--diagram file not found"):
+        dashboard_template.generate_dashboard_html({"pathways": []}, diagram_path=str(target_dir))
+
+    with pytest.raises(ValueError, match="--output path is a directory"):
+        reactome_analysis._write_output("ok", target_dir)
+
+
+def test_nan_and_infinity_json_fail_closed_in_cli_and_dashboard(tmp_path: pathlib.Path) -> None:
+    nan_file = tmp_path / "nan.json"
+    nan_file.write_text('{"pathways": [{"entities": {"fdr": NaN}}]}', encoding="utf-8")
+    out_html = tmp_path / "dash.html"
+
+    with pytest.raises(ValueError, match="Invalid JSON"):
+        _run_cli(["dashboard", "--input", str(nan_file), "--output", str(out_html)])
+
+    with pytest.raises(ValueError):
+        dashboard_template.generate_dashboard_html({"pathways": [{"entities": {"fdr": float("nan")}}]})
+
+    with pytest.raises(ValueError):
+        dashboard_template.generate_dashboard_html({"pathways": [{"entities": {"fdr": float("inf")}}]})
+
+    # title=None falls back cleanly to default title without AttributeError.
+    html_out = dashboard_template.generate_dashboard_html({"pathways": []}, title=None)  # type: ignore[arg-type]
+    assert dashboard_template.DEFAULT_DASHBOARD_TITLE in html_out
+
+
+@pytest.mark.parametrize("bad_json", ["null", "[]", "123", '"hello"', "true", '{"a": NaN}'])
+def test_import_json_and_form_reject_non_object_and_nan_json(tmp_path: pathlib.Path, bad_json: str) -> None:
+    out_file = tmp_path / "imported.json"
+    with pytest.raises(ValueError, match="Invalid JSON"):
+        _run_cli(["import-json", "--data", bad_json, "--output", str(out_file)])
+    with pytest.raises(ValueError, match="Invalid JSON"):
+        _run_cli(["import-form", "--data", bad_json, "--output", str(out_file)])
+    assert FakeHttpClient.calls == []
+
+
+def test_license_check_survives_missing_home_and_whitespace_xdg(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", "   ")
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: (_ for _ in ()).throw(RuntimeError("no home"))))
+    FakeHttpClient.next_response = FakeResponse(text="reactome")
+
+    _run_cli(["db-name", "--output", str(tmp_path / "db.json")])
+    assert (tmp_path / reactome_analysis.EULA_LICENSE_FILE).is_file()
+    assert not (tmp_path / "   ").exists()
+    assert FakeHttpClient.closed_count == 1
+
+
+def test_p2_cli_boundary_validations(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
+    out_file = tmp_path / "out.json"
+
+    # Invalid POLITE_HTTP_USER_AGENT fails closed before any HTTP call.
+    for bad_ua in ("   ", "bad\r\nX-Injected: 1", "bad\x1fua"):
+        monkeypatch.setenv("POLITE_HTTP_USER_AGENT", bad_ua)
+        with pytest.raises(ValueError, match="POLITE_HTTP_USER_AGENT"):
+            _run_cli(["db-name", "--output", str(out_file)])
+    monkeypatch.delenv("POLITE_HTTP_USER_AGENT", raising=False)
+
+    # Malformed URLs (missing host, invalid port, embedded whitespace/CRLF) fail closed.
+    for bad_url in ("https://:80", "https://user@", "https://example.com:badport", "https://example.com/a\nb"):
+        with pytest.raises(ValueError, match="Invalid URL"):
+            _run_cli(["analyze-url", "--url", bad_url, "--output", str(out_file)])
+
+    # Empty/whitespace search --query and trailing-slash --output fail closed.
+    with pytest.raises(ValueError, match="--query"):
+        _run_cli(["search", "--query", "   ", "--output", str(out_file)])
+    with pytest.raises(ValueError, match="--output"):
+        _run_cli(["db-name", "--output", str(tmp_path / "newdir") + "/"])
+    assert FakeHttpClient.calls == []
+
+    # page_wrap parses negative integers (e.g., Reactome -1 for pathway not found).
+    FakeHttpClient.next_response = FakeResponse(text="-1")
+    _run_cli(["token-page", "--token", "TOK", "--pathway", "R-HSA-1", "--output", str(out_file)])
+    assert json.loads(out_file.read_text(encoding="utf-8")) == {"page": -1}
+
+    # _summarize_result truncates secondary lists even when pathways is short.
+    summarized = reactome_analysis._summarize_result(
+        {"pathways": [{"stId": "R-1"}], "identifiers": list(range(25))},
+        max_items=5,
+    )
+    assert len(summarized["identifiers"]) == 5
+    assert summarized["_truncated"] is True
+
+    # Multipart filename sanitizes backslashes/control chars and defaults to analysis.json for JSON forms.
+    body, _headers = reactome_analysis._build_multipart_payload(
+        "{}",
+        "\r\n\x00",
+        "application/json",
+        default_filename="analysis.json",
+    )
+    assert b'filename="analysis.json"' in body
+    body2, _ = reactome_analysis._build_multipart_payload("TP53", 'dir\\evil"name.txt', "text/plain")
+    assert b'filename="dir_evil_name.txt"' in body2
+
+
+@requires_node
+def test_dashboard_sort_initial_click_null_ordering_trimmed_exp_and_drag_guards(dashboard_sample_html: str) -> None:
+    # Verify ARIA/keyboard markup on generated HTML and committed sample.
+    data = {
+        "pathways": [
+            {"stId": "R-2", "name": "Beta", "entities": {"found": 2, "fdr": 0.04, "exp": [" TP53 "]}},
+            {"stId": "R-1", "name": "Alpha", "entities": {"found": 5, "fdr": 0.001, "exp": ["BRCA1"]}},
+            {"stId": "R-3", "name": "NoStats", "entities": {"found": None, "fdr": None, "exp": []}},
+            {"stId": "R-4", "name": "BadFdr", "entities": {"found": 1, "fdr": 2.5, "exp": []}},
+        ]
+    }
+    html_out = dashboard_template.generate_dashboard_html(data)
+    for html_doc in (html_out, dashboard_sample_html):
+        assert 'id="search-input"' in html_doc and 'aria-label="Search pathways or stable IDs"' in html_doc
+        assert 'id="fdr-filter"' in html_doc and 'aria-label="Filter by FDR threshold"' in html_doc
+        assert 'scope="col" tabindex="0" aria-sort="none" data-sort-col="5"' in html_doc
+
+    res = _run_dashboard_js(
+        html_out,
+        """
+        __elements["fdr-filter"].value = "1.0";
+
+        // First click on FDR sorts ASC (not DESC!), with null stats LAST.
+        sortTable(5);
+        const fdrAsc = pathwaysList.map((p) => p.stId);
+
+        // Second click sorts DESC, with null stats STILL LAST.
+        sortTable(5);
+        const fdrDesc = pathwaysList.map((p) => p.stId);
+
+        // Sorting found ASC keeps null stats LAST (not first).
+        sortTable(2);
+        const foundAsc = pathwaysList.map((p) => p.stId);
+
+        // Trimmed chip derived from " TP53 " matches pathway R-2.
+        const chipsHtml = __elements["highlight-chips-container"].innerHTML;
+        filterByCandidateEntity("TP53");
+        const tp53Matches = __elements["active-gene-count"].textContent;
+
+        // Right-click on diagram viewport must not start dragging.
+        __elements["diagram-viewport"].dispatch("mousedown", { button: 2, clientX: 10, clientY: 10, target: {} });
+        const draggingAfterRightClick = __elements["diagram-viewport"].classList.contains("dragging");
+
+        // Left-click starts dragging, and window blur clears it.
+        __elements["diagram-viewport"].dispatch("mousedown", { button: 0, clientX: 10, clientY: 10, target: { closest: () => null } });
+        const draggingAfterLeftClick = __elements["diagram-viewport"].classList.contains("dragging");
+        (__winListeners["blur"] || []).forEach((fn) => fn());
+        const draggingAfterBlur = __elements["diagram-viewport"].classList.contains("dragging");
+
+        return {
+          fdrAsc,
+          fdrDesc,
+          foundAsc,
+          chipsHtml,
+          tp53Matches,
+          draggingAfterRightClick,
+          draggingAfterLeftClick,
+          draggingAfterBlur,
+          barHtml: __elements["bar-chart-container"].innerHTML,
+        };
+        """,
+    )
+
+    assert res["fdrAsc"] == ["R-1", "R-2", "R-4", "R-3"]
+    assert res["fdrDesc"] == ["R-4", "R-2", "R-1", "R-3"]
+    assert res["foundAsc"] == ["R-4", "R-2", "R-1", "R-3"]
+    assert '<button type="button" class="gene-chip' in str(res["chipsHtml"])
+    assert 'aria-pressed="false"' in str(res["chipsHtml"])
+    assert res["tp53Matches"] == 1
+    assert res["draggingAfterRightClick"] is False
+    assert res["draggingAfterLeftClick"] is True
+    assert res["draggingAfterBlur"] is False
+    # Malformed fdr=2.5 clamps bar score to 0.0 (never negative "-0.4").
+    assert ">-0." not in str(res["barHtml"])

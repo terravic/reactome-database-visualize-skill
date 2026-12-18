@@ -134,6 +134,11 @@ def _render_diagram_element(diagram_path: str | None) -> str:
             raw_bytes = fh.read()
     except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as err:
         raise ValueError(f"--diagram file not found: {diagram_path}") from err
+    except PermissionError as err:
+        # Windows raises PermissionError instead of IsADirectoryError when opening a directory.
+        if diag_file.is_dir():
+            raise ValueError(f"--diagram file not found: {diagram_path}") from err
+        raise
 
     if not raw_bytes:
         raise ValueError(f"--diagram file is empty: {diagram_path}")
@@ -476,6 +481,14 @@ _HTML_TITLE_TO_H1 = """</title>
       color: var(--accent);
     }
 
+    th:focus-visible,
+    .btn:focus-visible,
+    .gene-chip:focus-visible,
+    .filter-select:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
     td {
       padding: 0.75rem 1rem;
       border-bottom: 1px solid var(--border-color-subtle);
@@ -602,6 +615,7 @@ _HTML_TITLE_TO_H1 = """</title>
       color: var(--accent-text);
       border: 1px solid var(--border-color);
       border-radius: 6px;
+      font-family: inherit;
       font-size: 0.8rem;
       font-weight: 600;
       cursor: pointer;
@@ -761,9 +775,9 @@ _HTML_H1_TO_DIAGRAM = """</h1>
         <div class="card-title">Enriched Biological Pathways Table</div>
         <div class="table-controls">
           <div class="search-box">
-            <input type="text" id="search-input" class="search-input" placeholder="Search pathways, IDs..." oninput="onSearchInput()" />
+            <input type="text" id="search-input" class="search-input" placeholder="Search pathways, IDs..." aria-label="Search pathways or stable IDs" oninput="onSearchInput()" />
           </div>
-          <select id="fdr-filter" class="filter-select" onchange="filterTable()">
+          <select id="fdr-filter" class="filter-select" aria-label="Filter by FDR threshold" onchange="filterTable()">
             <option value="1.0">All Pathways</option>
             <option value="0.05" selected>FDR &le; 0.05</option>
             <option value="0.01">FDR &le; 0.01</option>
@@ -776,20 +790,20 @@ _HTML_H1_TO_DIAGRAM = """</h1>
 
       <div id="active-gene-banner" class="active-filter-banner">
         <span>Filtering by Candidate Entity: <strong id="active-gene-name">-</strong> (<span id="active-gene-count">0</span> pathways)</span>
-        <button class="btn" style="padding: 0.2rem 0.5rem; font-size: 0.75rem;" onclick="setActiveGeneFilter(null)">Clear Filter</button>
+        <button type="button" class="btn" style="padding: 0.2rem 0.5rem; font-size: 0.75rem;" onclick="setActiveGeneFilter(null)">Clear Filter</button>
       </div>
 
       <div class="table-wrapper">
         <table>
           <thead>
             <tr>
-              <th onclick="sortTable(0)">Stable ID ⇕</th>
-              <th onclick="sortTable(1)">Pathway Name ⇕</th>
-              <th onclick="sortTable(2)">Entities Found / Total ⇕</th>
-              <th onclick="sortTable(3)">Entities Ratio ⇕</th>
-              <th onclick="sortTable(4)">p-Value ⇕</th>
-              <th onclick="sortTable(5)">FDR ⇕</th>
-              <th>Actions</th>
+              <th scope="col" tabindex="0" aria-sort="none" data-sort-col="0" onclick="sortTable(0)" onkeydown="onSortHeaderKeydown(event, 0)">Stable ID ⇕</th>
+              <th scope="col" tabindex="0" aria-sort="none" data-sort-col="1" onclick="sortTable(1)" onkeydown="onSortHeaderKeydown(event, 1)">Pathway Name ⇕</th>
+              <th scope="col" tabindex="0" aria-sort="none" data-sort-col="2" onclick="sortTable(2)" onkeydown="onSortHeaderKeydown(event, 2)">Entities Found / Total ⇕</th>
+              <th scope="col" tabindex="0" aria-sort="none" data-sort-col="3" onclick="sortTable(3)" onkeydown="onSortHeaderKeydown(event, 3)">Entities Ratio ⇕</th>
+              <th scope="col" tabindex="0" aria-sort="none" data-sort-col="4" onclick="sortTable(4)" onkeydown="onSortHeaderKeydown(event, 4)">p-Value ⇕</th>
+              <th scope="col" tabindex="0" aria-sort="none" data-sort-col="5" onclick="sortTable(5)" onkeydown="onSortHeaderKeydown(event, 5)">FDR ⇕</th>
+              <th scope="col">Actions</th>
             </tr>
           </thead>
           <tbody id="table-body"></tbody>
@@ -801,16 +815,16 @@ _HTML_H1_TO_DIAGRAM = """</h1>
       <div class="card-header">
         <div class="card-title">Pathway Diagram Visualization</div>
         <div class="diagram-toolbar">
-          <button class="btn" onclick="zoomIn()" title="Zoom In">Zoom +</button>
-          <button class="btn" onclick="zoomOut()" title="Zoom Out">Zoom -</button>
-          <button class="btn" onclick="resetZoom()" title="Reset Zoom">Reset</button>
+          <button type="button" class="btn" onclick="zoomIn()" title="Zoom In">Zoom +</button>
+          <button type="button" class="btn" onclick="zoomOut()" title="Zoom Out">Zoom -</button>
+          <button type="button" class="btn" onclick="resetZoom()" title="Reset Zoom">Reset</button>
           <span class="zoom-badge" id="zoom-level-badge">100%</span>
-          <button class="btn" id="fullscreen-btn" onclick="toggleFullscreen()" title="Toggle Fullscreen View">Fullscreen</button>
+          <button type="button" class="btn" id="fullscreen-btn" onclick="toggleFullscreen()" title="Toggle Fullscreen View">Fullscreen</button>
         </div>
       </div>
 
       <div class="diagram-viewport" id="diagram-viewport">
-        <button id="fullscreen-exit-btn" class="btn fullscreen-exit-btn" onclick="toggleFullscreen()" title="Exit Fullscreen (or press Escape)">
+        <button type="button" id="fullscreen-exit-btn" class="btn fullscreen-exit-btn" onclick="toggleFullscreen()" title="Exit Fullscreen (or press Escape)">
           Exit Fullscreen (ESC)
         </button>
         <div class="diagram-stage" id="diagram-stage">
@@ -829,7 +843,6 @@ _HTML_AFTER_JSON = """
   </script>
 
   <script>
-    const DEFAULT_SORT_COLUMN = 5; // FDR
     const TOP_CHART_LIMIT = 10;
     const SIGNIFICANCE_FDR_THRESHOLD = 0.05;
     const MIN_ZOOM = 0.2;
@@ -861,10 +874,10 @@ _HTML_AFTER_JSON = """
     const SORT_COLUMNS = [
       { isString: true, get: (p) => String(p.stId || "") },
       { isString: true, get: (p) => String(p.name || "") },
-      { isString: false, get: (p) => entityNum(p, "found", Number.NEGATIVE_INFINITY) },
-      { isString: false, get: (p) => entityNum(p, "ratio", Number.NEGATIVE_INFINITY) },
-      { isString: false, get: (p) => entityNum(p, "pValue", Number.POSITIVE_INFINITY) },
-      { isString: false, get: (p) => entityNum(p, "fdr", Number.POSITIVE_INFINITY) },
+      { isString: false, get: (p) => entityNum(p, "found", null) },
+      { isString: false, get: (p) => entityNum(p, "ratio", null) },
+      { isString: false, get: (p) => entityNum(p, "pValue", null) },
+      { isString: false, get: (p) => entityNum(p, "fdr", null) },
     ];
 
     let analysisData = {};
@@ -873,7 +886,7 @@ _HTML_AFTER_JSON = """
     let top10Pathways = [];
     let significantCount = 0;
     let candidateIdentifiers = [];
-    let sortColumn = DEFAULT_SORT_COLUMN;
+    let sortColumn = null;
     let sortAsc = true;
     let activeSelectedGene = null;
     let currentThemePreference = "system";
@@ -964,9 +977,11 @@ _HTML_AFTER_JSON = """
           expLowerSet = new Set();
           for (const entry of expList) {
             if (typeof entry !== "string") continue;
-            expLowerSet.add(entry.toLowerCase());
+            const trimmed = entry.trim();
+            if (!trimmed) continue;
+            expLowerSet.add(trimmed.toLowerCase());
             if (!hasExplicitIdentifiers) {
-              addUniqueIdentifier(entry, seenIds, derivedIds);
+              addUniqueIdentifier(trimmed, seenIds, derivedIds);
             }
           }
         }
@@ -1040,6 +1055,14 @@ _HTML_AFTER_JSON = """
       initThemeControls();
 
       bindDelegatedClick(dom.barChart, ".bar-group", "data-pathway-name", filterByPathwayName);
+      dom.barChart.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        const target = e.target && typeof e.target.closest === "function" ? e.target.closest(".bar-group") : null;
+        if (!target) return;
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        const value = target.getAttribute("data-pathway-name");
+        if (value !== null) filterByPathwayName(value);
+      });
       bindDelegatedClick(dom.highlightChips, ".gene-chip", "data-gene", filterByCandidateEntity);
 
       populateSummary();
@@ -1172,8 +1195,8 @@ _HTML_AFTER_JSON = """
 
       const scores = top10Pathways.map((p) => {
         const fdrVal = entityNum(p, "fdr");
-        // Clamp FDR at 1e-15 so fdr === 0 plots cleanly instead of yielding Infinity.
-        return fdrVal !== null ? -Math.log10(Math.max(fdrVal, 1e-15)) : 0.0;
+        // Clamp FDR at [1e-15, 1.0] so fdr === 0 plots cleanly and malformed fdr > 1 never yields negative bars.
+        return fdrVal !== null ? Math.max(0.0, -Math.log10(Math.max(fdrVal, 1e-15))) : 0.0;
       });
 
       const maxScore = Math.max(...scores, 1.0);
@@ -1194,7 +1217,7 @@ _HTML_AFTER_JSON = """
         const displayName = rawName.length > 28 ? rawName.substring(0, 26) + "..." : rawName;
 
         return `
-          <g class="bar-group" style="cursor: pointer;" data-pathway-name="${escapeHtml(rawName)}">
+          <g class="bar-group" role="button" tabindex="0" style="cursor: pointer;" data-pathway-name="${escapeHtml(rawName)}">
             <text x="${leftMargin - 10}" y="${y + 13}" text-anchor="end" fill="${palette.textSecondary}" font-size="11px">${escapeHtml(displayName)}</text>
             <rect x="${leftMargin}" y="${y}" width="${barW}" height="${barHeight}" rx="4" fill="${palette.accent}" opacity="0.9"></rect>
             <text x="${leftMargin + barW + 8}" y="${y + 13}" fill="${palette.textPrimary}" font-size="11px" font-weight="600">${score.toFixed(1)}</text>
@@ -1333,6 +1356,21 @@ _HTML_AFTER_JSON = """
       dom.pathwaysTableCard.scrollIntoView({ behavior: "smooth" });
     }
 
+    function onSortHeaderKeydown(e, colIdx) {
+      if (e.key === "Enter" || e.key === " ") {
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        sortTable(colIdx);
+      }
+    }
+
+    function updateSortHeaderAria() {
+      if (typeof document.querySelectorAll !== "function") return;
+      for (const th of document.querySelectorAll("th[data-sort-col]")) {
+        const idx = Number(th.getAttribute("data-sort-col"));
+        th.setAttribute("aria-sort", idx === sortColumn ? (sortAsc ? "ascending" : "descending") : "none");
+      }
+    }
+
     function sortTable(colIdx) {
       const column = SORT_COLUMNS[colIdx];
       if (!column) return;
@@ -1352,9 +1390,12 @@ _HTML_AFTER_JSON = """
           return dir * collator.compare(vA, vB);
         }
         if (vA === vB) return 0;
+        if (vA === null) return 1;
+        if (vB === null) return -1;
         return dir * (vA - vB);
       });
 
+      updateSortHeaderAria();
       renderTable();
     }
 
@@ -1373,9 +1414,15 @@ _HTML_AFTER_JSON = """
 
     function initDiagramInteractions() {
       const viewport = dom.diagramViewport;
+      const stopDragging = () => {
+        if (!isDragging) return;
+        isDragging = false;
+        viewport.classList.remove("dragging");
+      };
 
       viewport.addEventListener("mousedown", (e) => {
-        if (e.target && (e.target.id === "fullscreen-exit-btn" || e.target.classList.contains("btn"))) return;
+        if (e.button !== undefined && e.button !== 0) return;
+        if (e.target && typeof e.target.closest === "function" && e.target.closest("#fullscreen-exit-btn, .btn")) return;
         isDragging = true;
         startX = e.clientX - panX;
         startY = e.clientY - panY;
@@ -1389,11 +1436,8 @@ _HTML_AFTER_JSON = """
         schedulePanTransform();
       });
 
-      window.addEventListener("mouseup", () => {
-        if (!isDragging) return;
-        isDragging = false;
-        viewport.classList.remove("dragging");
-      });
+      window.addEventListener("mouseup", stopDragging);
+      window.addEventListener("blur", stopDragging);
 
       viewport.addEventListener("wheel", (e) => {
         e.preventDefault();
@@ -1458,10 +1502,11 @@ _HTML_AFTER_JSON = """
       container.style.display = "flex";
       const chipsHtml = candidateIdentifiers.map((id) => {
         const escaped = escapeHtml(id);
+        const isActive = activeSelectedGene === id;
         return `
-          <span class="gene-chip ${activeSelectedGene === id ? "active" : ""}" data-gene="${escaped}">
+          <button type="button" class="gene-chip ${isActive ? "active" : ""}" data-gene="${escaped}" aria-pressed="${isActive ? "true" : "false"}">
             <span>${escaped}</span>
-          </span>
+          </button>
         `;
       }).join("");
 
@@ -1475,7 +1520,9 @@ _HTML_AFTER_JSON = """
         return;
       }
       for (const chip of container.querySelectorAll(".gene-chip")) {
-        if (chip.getAttribute("data-gene") === activeSelectedGene) {
+        const isActive = chip.getAttribute("data-gene") === activeSelectedGene;
+        chip.setAttribute("aria-pressed", isActive ? "true" : "false");
+        if (isActive) {
           chip.classList.add("active");
         } else {
           chip.classList.remove("active");
@@ -1521,8 +1568,8 @@ def generate_dashboard_html(
         raise ValueError(f"Expected analysis data to be a JSON object or array, got {type(data).__name__}.")
 
     diagram_element = _render_diagram_element(diagram_path)
-    safe_title = html.escape(title, quote=True)
-    json_str = json.dumps(data, separators=(",", ":")).translate(_SCRIPT_JSON_ESCAPES)
+    safe_title = html.escape(DEFAULT_DASHBOARD_TITLE if title is None else str(title), quote=True)
+    json_str = json.dumps(data, separators=(",", ":"), allow_nan=False).translate(_SCRIPT_JSON_ESCAPES)
 
     return "".join(
         (

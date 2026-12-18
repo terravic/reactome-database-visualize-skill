@@ -186,7 +186,7 @@ Export graphical representations of pathway diagrams or reactions in raster (PNG
 
 ## 15. Interactive UI Dashboard
 
-Generates standalone, responsive HTML/CSS/JS visual dashboards featuring light/dark mode toggles, $-\log_{10}(\text{FDR})$ statistical charts, sortable data tables, and embedded diagram viewers.
+Generates standalone, responsive HTML/CSS/JS visual dashboards featuring Light/Dark/System theme controls, $-\log_{10}(\text{FDR})$ statistical charts, sortable data tables, and embedded diagram viewers.
 
 | Subcommand | Method | Service | Output Format | Key Parameters | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |

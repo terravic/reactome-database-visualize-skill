@@ -754,24 +754,22 @@
     }
 
     function parseEmbeddedPayload(raw) {
+      let parsed;
       try {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          return { data: {}, pathways: parsed.filter((p) => p && typeof p === "object") };
-        }
-        if (parsed && typeof parsed === "object") {
-          let rawList = [];
-          if (Array.isArray(parsed.pathways)) {
-            rawList = parsed.pathways;
-          } else if (Array.isArray(parsed.results)) {
-            rawList = parsed.results;
-          }
-          return { data: parsed, pathways: rawList.filter((p) => p && typeof p === "object") };
-        }
+        parsed = JSON.parse(raw);
       } catch (e) {
         console.error("Could not parse analysis data", e);
+        return { data: {}, pathways: [] };
       }
-      return { data: {}, pathways: [] };
+      if (Array.isArray(parsed)) {
+        return { data: {}, pathways: parsed.filter((p) => p && typeof p === "object") };
+      }
+      if (!parsed || typeof parsed !== "object") {
+        return { data: {}, pathways: [] };
+      }
+      const candidates = Array.isArray(parsed.pathways) ? parsed.pathways : parsed.results;
+      const rawList = Array.isArray(candidates) ? candidates : [];
+      return { data: parsed, pathways: rawList.filter((p) => p && typeof p === "object") };
     }
 
     function addUniqueIdentifier(val, seen, out) {
@@ -783,18 +781,50 @@
       }
     }
 
-    function indexPathways(list, hasExplicitIdentifiers) {
+    function extractExpSet(pathway, onIdentifier) {
+      const expList = pathway.entities && Array.isArray(pathway.entities.exp) ? pathway.entities.exp : null;
+      if (!expList || expList.length === 0) return null;
+      const expLowerSet = new Set();
+      for (const entry of expList) {
+        if (typeof entry !== "string") continue;
+        const trimmed = entry.trim();
+        if (!trimmed) continue;
+        expLowerSet.add(trimmed.toLowerCase());
+        if (onIdentifier) onIdentifier(trimmed);
+      }
+      return expLowerSet.size > 0 ? expLowerSet : null;
+    }
+
+    function insertTopPathway(topEntries, pathway, fdr) {
+      // Maintain top-N by ascending FDR with stable tie order so table sorting cannot alter charts.
+      const sortFdr = fdr !== null ? fdr : Number.POSITIVE_INFINITY;
+      if (topEntries.length === TOP_CHART_LIMIT && sortFdr >= topEntries[TOP_CHART_LIMIT - 1].fdr) {
+        return;
+      }
+      let pos = topEntries.length;
+      while (pos > 0 && topEntries[pos - 1].fdr > sortFdr) {
+        pos -= 1;
+      }
+      topEntries.splice(pos, 0, { pathway, fdr: sortFdr });
+      if (topEntries.length > TOP_CHART_LIMIT) {
+        topEntries.pop();
+      }
+    }
+
+    function indexPathways(list, explicitIdentifiers = null) {
       pathwayMeta = new WeakMap();
       const topEntries = [];
       significantCount = 0;
 
       const seenIds = new Set();
       const derivedIds = [];
-      if (hasExplicitIdentifiers) {
-        for (const id of analysisData.identifiers) {
+      const deriveFromExp = !Array.isArray(explicitIdentifiers);
+      if (!deriveFromExp) {
+        for (const id of explicitIdentifiers) {
           addUniqueIdentifier(id, seenIds, derivedIds);
         }
       }
+      const onDerivedId = deriveFromExp ? (id) => addUniqueIdentifier(id, seenIds, derivedIds) : null;
 
       for (const p of list) {
         const fdr = entityNum(p, "fdr", null);
@@ -802,42 +832,15 @@
           significantCount += 1;
         }
 
-        let expLowerSet = null;
-        const expList = p.entities && Array.isArray(p.entities.exp) ? p.entities.exp : null;
-        if (expList && expList.length > 0) {
-          expLowerSet = new Set();
-          for (const entry of expList) {
-            if (typeof entry !== "string") continue;
-            const trimmed = entry.trim();
-            if (!trimmed) continue;
-            expLowerSet.add(trimmed.toLowerCase());
-            if (!hasExplicitIdentifiers) {
-              addUniqueIdentifier(trimmed, seenIds, derivedIds);
-            }
-          }
-        }
-
         pathwayMeta.set(p, {
           nameLower: String(p.name || "").toLowerCase(),
           stIdLower: String(p.stId || "").toLowerCase(),
           fdr,
-          expLowerSet,
+          expLowerSet: extractExpSet(p, onDerivedId),
           rowHtml: null,
         });
 
-        // Maintain top-N by ascending FDR with stable tie order so table sorting cannot alter charts.
-        const sortFdr = fdr !== null ? fdr : Number.POSITIVE_INFINITY;
-        if (topEntries.length === TOP_CHART_LIMIT && sortFdr >= topEntries[TOP_CHART_LIMIT - 1].fdr) {
-          continue;
-        }
-        let pos = topEntries.length;
-        while (pos > 0 && topEntries[pos - 1].fdr > sortFdr) {
-          pos -= 1;
-        }
-        topEntries.splice(pos, 0, { pathway: p, fdr: sortFdr });
-        if (topEntries.length > TOP_CHART_LIMIT) {
-          topEntries.pop();
-        }
+        insertTopPathway(topEntries, p, fdr);
       }
 
       top10Pathways = topEntries.map((entry) => entry.pathway);
@@ -881,7 +884,7 @@
       const loaded = parseEmbeddedPayload(dom.rawData.textContent);
       analysisData = loaded.data;
       pathwaysList = loaded.pathways;
-      indexPathways(pathwaysList, Array.isArray(analysisData.identifiers));
+      indexPathways(pathwaysList, analysisData.identifiers);
 
       initThemeControls();
 
@@ -1196,9 +1199,10 @@
 
     function updateSortHeaderAria() {
       if (typeof document.querySelectorAll !== "function") return;
+      const activeDir = sortAsc ? "ascending" : "descending";
       for (const th of document.querySelectorAll("th[data-sort-col]")) {
         const idx = Number(th.getAttribute("data-sort-col"));
-        th.setAttribute("aria-sort", idx === sortColumn ? (sortAsc ? "ascending" : "descending") : "none");
+        th.setAttribute("aria-sort", idx === sortColumn ? activeDir : "none");
       }
     }
 

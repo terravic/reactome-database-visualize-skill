@@ -1188,20 +1188,20 @@ def test_windows_permission_error_on_directory_paths_fails_closed(
 ) -> None:
     target_dir = tmp_path / "a_dir"
     target_dir.mkdir()
-    orig_open = open
+    orig_os_open = os.open
     orig_replace = os.replace
 
-    def _win_open(file: object, *args: object, **kwargs: object) -> object:
-        if pathlib.Path(str(file)) == target_dir:
-            raise PermissionError(13, "Permission denied", str(file))
-        return orig_open(file, *args, **kwargs)  # type: ignore[arg-type]
+    def _win_os_open(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], flags: int, mode: int = 0o777) -> int:
+        if pathlib.Path(os.fsdecode(path)) == target_dir:
+            raise PermissionError(13, "Permission denied", os.fsdecode(path))
+        return orig_os_open(path, flags, mode)
 
     def _win_replace(src: object, dst: object) -> None:
         if pathlib.Path(str(dst)) == target_dir:
             raise PermissionError(5, "Access is denied", str(dst))
         orig_replace(src, dst)  # type: ignore[arg-type]
 
-    monkeypatch.setattr("builtins.open", _win_open)
+    monkeypatch.setattr(os, "open", _win_os_open)
     monkeypatch.setattr(os, "replace", _win_replace)
 
     with pytest.raises(ValueError, match="--input not found"):
@@ -1212,6 +1212,93 @@ def test_windows_permission_error_on_directory_paths_fails_closed(
 
     with pytest.raises(ValueError, match="--output path is a directory"):
         reactome_analysis._write_output("ok", target_dir)
+
+
+def test_read_regular_file_bytes_rejects_fifo_socket_errno_and_oversized_files(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"0123456789")
+    empty = tmp_path / "empty.bin"
+    empty.write_bytes(b"")
+
+    assert dashboard_template.read_regular_file_bytes(sample, "missing", max_bytes=10) == b"0123456789"
+    assert dashboard_template.read_regular_file_bytes(sample, "missing", max_bytes=None) == b"0123456789"
+    assert dashboard_template.read_regular_file_bytes(empty, "missing", max_bytes=0) == b""
+
+    # Rejects files exceeding max_bytes (both via st_size fast-fail and via bounded read when st_size == 0).
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        dashboard_template.read_regular_file_bytes(sample, "missing", max_bytes=9)
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        dashboard_template.read_regular_file_bytes(sample, "missing", max_bytes=0)
+
+    orig_fstat = os.fstat
+
+    def _zero_size_fstat(fd: int) -> os.stat_result:
+        st = orig_fstat(fd)
+        return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 0, st.st_atime, st.st_mtime, st.st_ctime))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "fstat", _zero_size_fstat)
+        with pytest.raises(ValueError, match="maximum allowed size"):
+            dashboard_template.read_regular_file_bytes(sample, "missing", max_bytes=9)
+        with pytest.raises(ValueError, match="maximum allowed size"):
+            dashboard_template.read_regular_file_bytes(sample, "missing", max_bytes=0)
+
+    # Multi-chunk accumulation, exact-limit reassembly, and multi-chunk overflow rejection.
+    with monkeypatch.context() as mp:
+        mp.setattr(dashboard_template, "_READ_CHUNK_SIZE", 4)
+        assert dashboard_template.read_regular_file_bytes(sample, "missing", max_bytes=10) == b"0123456789"
+        mp.setattr(os, "fstat", _zero_size_fstat)
+        assert dashboard_template.read_regular_file_bytes(sample, "missing", max_bytes=10) == b"0123456789"
+        with pytest.raises(ValueError, match="maximum allowed size"):
+            dashboard_template.read_regular_file_bytes(sample, "missing", max_bytes=9)
+
+    for bad_max_bytes in (-1, True, False, float("nan"), float("inf"), 10.5, "10"):
+        with pytest.raises(ValueError, match="max_bytes"):
+            dashboard_template.read_regular_file_bytes(sample, "missing", max_bytes=bad_max_bytes)  # type: ignore[arg-type]
+
+    # When both os.open and path.is_dir fail with PermissionError, re-raise the original os.open error.
+    with monkeypatch.context() as mp:
+        open_err = PermissionError(13, "open denied", str(sample))
+
+        def _deny_open(*_args: object, **_kwargs: object) -> int:
+            raise open_err
+
+        def _deny_is_dir(_self: pathlib.Path) -> bool:
+            raise PermissionError(13, "stat denied", str(sample))
+
+        mp.setattr(os, "open", _deny_open)
+        mp.setattr(pathlib.Path, "is_dir", _deny_is_dir)
+        with pytest.raises(PermissionError) as exc_info:
+            dashboard_template.read_regular_file_bytes(sample, "missing")
+        assert exc_info.value is open_err
+        assert exc_info.value.__context__ is None
+
+    # Opening a FIFO with no writer must fail immediately without blocking.
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "trap.fifo"
+        os.mkfifo(fifo_path)
+        with pytest.raises(ValueError, match="not a regular file"):
+            dashboard_template.read_regular_file_bytes(fifo_path, "not a regular file")
+
+    # Opening a Unix socket (ENXIO on Linux / EOPNOTSUPP on macOS) maps consistently to ValueError.
+    for code in sorted(dashboard_template._NON_REGULAR_ERRNOS):
+        with monkeypatch.context() as mp:
+            def _raise_non_regular(*_args: object, _code: int = code, **_kwargs: object) -> int:
+                raise OSError(_code, "non-regular")
+
+            mp.setattr(os, "open", _raise_non_regular)
+            with pytest.raises(ValueError, match="not a regular file"):
+                dashboard_template.read_regular_file_bytes(sample, "not a regular file")
+
+
+def test_read_utf8_file_normalizes_bom_and_universal_newlines(tmp_path: pathlib.Path) -> None:
+    mixed = tmp_path / "mixed_newlines.txt"
+    mixed.write_bytes(b"\xef\xbb\xbfTP53\r\nBRCA1\rEGFR\r\r\nMYC\n")
+
+    assert reactome_analysis._read_utf8_file(str(mixed), "--file") == "TP53\nBRCA1\nEGFR\n\nMYC\n"
 
 
 def test_nan_and_infinity_json_fail_closed_in_cli_and_dashboard(tmp_path: pathlib.Path) -> None:
@@ -1353,6 +1440,12 @@ def test_dashboard_sort_initial_click_null_ordering_trimmed_exp_and_drag_guards(
         (__winListeners["blur"] || []).forEach((fn) => fn());
         const draggingAfterBlur = __elements["diagram-viewport"].classList.contains("dragging");
 
+        // indexPathways handles omitted or non-array explicitIdentifiers by deriving from pathway exp.
+        indexPathways(pathwaysList);
+        const derivedWhenOmitted = candidateIdentifiers.slice();
+        indexPathways(pathwaysList, "TP53");
+        const derivedWhenString = candidateIdentifiers.slice();
+
         return {
           fdrAsc,
           fdrDesc,
@@ -1362,6 +1455,8 @@ def test_dashboard_sort_initial_click_null_ordering_trimmed_exp_and_drag_guards(
           draggingAfterRightClick,
           draggingAfterLeftClick,
           draggingAfterBlur,
+          derivedWhenOmitted,
+          derivedWhenString,
           barHtml: __elements["bar-chart-container"].innerHTML,
         };
         """,
@@ -1376,5 +1471,7 @@ def test_dashboard_sort_initial_click_null_ordering_trimmed_exp_and_drag_guards(
     assert res["draggingAfterRightClick"] is False
     assert res["draggingAfterLeftClick"] is True
     assert res["draggingAfterBlur"] is False
+    assert set(res["derivedWhenOmitted"]) == {"TP53", "BRCA1"}
+    assert set(res["derivedWhenString"]) == {"TP53", "BRCA1"}
     # Malformed fdr=2.5 clamps bar score to 0.0 (never negative "-0.4").
     assert ">-0." not in str(res["barHtml"])

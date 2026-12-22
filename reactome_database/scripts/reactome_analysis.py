@@ -22,7 +22,6 @@ import os
 import pathlib
 import re
 import secrets
-import stat
 import string
 import sys
 import tempfile
@@ -35,12 +34,45 @@ except ImportError:
     polite_http = None  # type: ignore[assignment]
 
 try:
-    from dashboard_template import DEFAULT_DASHBOARD_TITLE, generate_dashboard_html
+    from dashboard_template import DEFAULT_DASHBOARD_TITLE, generate_dashboard_html, read_regular_file_bytes
 except ImportError:
     script_dir = pathlib.Path(__file__).resolve().parent
     if str(script_dir) not in sys.path:
         sys.path.insert(0, str(script_dir))
-    from dashboard_template import DEFAULT_DASHBOARD_TITLE, generate_dashboard_html
+    from dashboard_template import DEFAULT_DASHBOARD_TITLE, generate_dashboard_html, read_regular_file_bytes
+
+
+class _ArgSpecRequired(typing.TypedDict):
+    flags: list[str]
+    help: str
+
+
+class _ArgSpec(_ArgSpecRequired, total=False):
+    type: typing.Callable[[str], typing.Any]
+    required: bool
+    dest: str
+    default: typing.Any
+    choices: list[typing.Any]
+    action: str
+
+
+class _CommandSpecRequired(typing.TypedDict):
+    name: str
+    help: str
+    path: str
+    handler: typing.Literal["json", "text_wrap", "page_wrap", "csv", "binary", "dashboard"]
+    args: list[_ArgSpec]
+
+
+class _CommandSpec(_CommandSpecRequired, total=False):
+    base: typing.Literal["analysis", "content"]
+    method: typing.Literal["GET", "POST"]
+    input_type: typing.Literal["text", "multipart", "multipart_json", "url", "json_body"]
+    accept: str
+    wrap_key: str
+    filterable: bool
+    param_map: list[tuple[str, str]]
+
 
 ANALYSIS_BASE_URL = "https://reactome.org/AnalysisService/"
 CONTENT_BASE_URL = "https://reactome.org/ContentService/"
@@ -186,6 +218,19 @@ def _validate_unit_float(value: typing.Any, message: str) -> float:
     return num
 
 
+def _pathway_meets_thresholds(pathway: typing.Any, checks: list[tuple[str, float]]) -> bool:
+    if not isinstance(pathway, dict):
+        return False
+    entities = pathway.get("entities")
+    if not isinstance(entities, dict):
+        return False
+    for key, limit in checks:
+        val = _finite_float(entities.get(key))
+        if val is None or val > limit:
+            return False
+    return True
+
+
 def _filter_pathways(
     data: typing.Any,
     fdr: float | None = None,
@@ -202,21 +247,7 @@ def _filter_pathways(
     if not isinstance(data, dict) or not isinstance(data.get("pathways"), list):
         return data
 
-    filtered = []
-    for pathway in data["pathways"]:
-        if not isinstance(pathway, dict):
-            continue
-        entities = pathway.get("entities")
-        if not isinstance(entities, dict):
-            continue
-        for key, limit in checks:
-            val = _finite_float(entities.get(key))
-            if val is None or val > limit:
-                break
-        else:
-            filtered.append(pathway)
-
-    return {**data, "pathways": filtered}
+    return {**data, "pathways": [p for p in data["pathways"] if _pathway_meets_thresholds(p, checks)]}
 
 
 def _summarize_result(data: typing.Any, max_items: int = 10) -> typing.Any:
@@ -272,18 +303,9 @@ def _read_utf8_file(raw_path: str | None, flag: str) -> str:
     if not cleaned:
         raise ValueError(f"{flag} path must not be empty.")
     path = pathlib.Path(cleaned).expanduser()
+    raw_bytes = read_regular_file_bytes(path, f"{flag} not found or is not a regular file: {raw_path}")
     try:
-        with open(path, "r", encoding="utf-8-sig") as fh:
-            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                raise ValueError(f"{flag} not found or is not a regular file: {raw_path}")
-            return fh.read()
-    except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as err:
-        raise ValueError(f"{flag} not found or is not a regular file: {raw_path}") from err
-    except PermissionError as err:
-        # Windows raises PermissionError instead of IsADirectoryError when opening a directory.
-        if path.is_dir():
-            raise ValueError(f"{flag} not found or is not a regular file: {raw_path}") from err
-        raise
+        return raw_bytes.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError as err:
         raise ValueError(f"{flag} is not valid UTF-8 ({raw_path}): {err}") from err
 
@@ -343,7 +365,7 @@ def _build_multipart_payload(
     return body, headers
 
 
-def _build_query_params(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> dict[str, str]:
+def _build_query_params(cmd_spec: _CommandSpec, args: argparse.Namespace) -> dict[str, str]:
     """Map parsed CLI arguments to API query parameters."""
     params: dict[str, str] = {}
     path_template = cmd_spec.get("path", "")
@@ -368,7 +390,7 @@ def _build_query_params(cmd_spec: dict[str, typing.Any], args: argparse.Namespac
     return params
 
 
-def _resolve_url_path(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> str:
+def _resolve_url_path(cmd_spec: _CommandSpec, args: argparse.Namespace) -> str:
     """Format path templates with validated, percent-encoded arguments."""
     path_template: str = cmd_spec["path"]
     fmt_kwargs: dict[str, str] = {}
@@ -436,7 +458,21 @@ def _parse_json_object_input(text: str, cmd_name: str) -> dict[str, typing.Any]:
     return parsed
 
 
-def _build_request_body(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> _RequestBody:
+def _build_multipart_body(
+    args: argparse.Namespace,
+    text_content: str,
+    *,
+    default_filename: str,
+    content_type: str,
+) -> _RequestBody:
+    file_arg = getattr(args, "file", None)
+    cleaned_file = str(file_arg).strip() if file_arg else ""
+    filename = pathlib.Path(cleaned_file).name if cleaned_file else default_filename
+    body, form_headers = _build_multipart_payload(text_content, filename, content_type, default_filename)
+    return _RequestBody(data=body, headers=form_headers)
+
+
+def _build_request_body(cmd_spec: _CommandSpec, args: argparse.Namespace) -> _RequestBody:
     input_type = cmd_spec.get("input_type")
     if input_type is None:
         return _RequestBody()
@@ -444,18 +480,16 @@ def _build_request_body(cmd_spec: dict[str, typing.Any], args: argparse.Namespac
         text_content = _read_input_text(args, normalize_commas=True)
         return _RequestBody(data=text_content.encode("utf-8"), headers={"Content-Type": "text/plain"})
     if input_type == "multipart":
-        is_json_form = bool(cmd_spec.get("multipart_json", False))
-        text_content = _read_input_text(args, normalize_commas=not is_json_form)
-        if is_json_form:
-            _parse_json_object_input(text_content, cmd_spec["name"])
-            default_filename, content_type = "analysis.json", "application/json"
-        else:
-            default_filename, content_type = "identifiers.txt", "text/plain"
-        file_arg = getattr(args, "file", None)
-        cleaned_file = str(file_arg).strip() if file_arg else ""
-        filename = pathlib.Path(cleaned_file).name if cleaned_file else default_filename
-        body, form_headers = _build_multipart_payload(text_content, filename, content_type, default_filename)
-        return _RequestBody(data=body, headers=form_headers)
+        text_content = _read_input_text(args, normalize_commas=True)
+        return _build_multipart_body(
+            args, text_content, default_filename="identifiers.txt", content_type="text/plain"
+        )
+    if input_type == "multipart_json":
+        text_content = _read_input_text(args, normalize_commas=False)
+        _parse_json_object_input(text_content, cmd_spec["name"])
+        return _build_multipart_body(
+            args, text_content, default_filename="analysis.json", content_type="application/json"
+        )
     if input_type == "url":
         return _RequestBody(data=_read_url_input(args).encode("utf-8"), headers={"Content-Type": "text/plain"})
     if input_type == "json_body":
@@ -466,7 +500,7 @@ def _build_request_body(cmd_spec: dict[str, typing.Any], args: argparse.Namespac
 
 def _build_json_payload(
     handler: str,
-    cmd_spec: dict[str, typing.Any],
+    cmd_spec: _CommandSpec,
     args: argparse.Namespace,
     path: str,
     resp: typing.Any,
@@ -497,7 +531,7 @@ def _build_json_payload(
 
 
 def _write_response(
-    cmd_spec: dict[str, typing.Any],
+    cmd_spec: _CommandSpec,
     args: argparse.Namespace,
     path: str,
     resp: typing.Any,
@@ -524,7 +558,7 @@ def _resolve_user_agent() -> str:
     return ua
 
 
-def _dispatch(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> None:
+def _dispatch(cmd_spec: _CommandSpec, args: argparse.Namespace) -> None:
     """Dynamic dispatcher executing HTTP request or local tool based on command specification."""
     dest = _resolve_output_path(args.output)
     if cmd_spec.get("handler", "json") == "dashboard":
@@ -537,8 +571,9 @@ def _dispatch(cmd_spec: dict[str, typing.Any], args: argparse.Namespace) -> None
         path = f"{path}?{urllib.parse.urlencode(query_params)}"
 
     headers: dict[str, str] = {}
-    if cmd_spec.get("accept"):
-        headers["Accept"] = cmd_spec["accept"]
+    accept = cmd_spec.get("accept")
+    if accept:
+        headers["Accept"] = accept
     req_body = _build_request_body(cmd_spec, args)
     if req_body.headers:
         headers.update(req_body.headers)
@@ -604,7 +639,7 @@ def _int_min(minimum: int, label: str) -> typing.Callable[[str], int]:
 _positive_int = _int_min(1, "positive")
 _non_negative_int = _int_min(0, "non-negative")
 
-_OUT = {
+_OUT: _ArgSpec = {
     "flags": ["--output", "-o"],
     "type": str,
     "required": True,
@@ -612,42 +647,42 @@ _OUT = {
     "help": "Target output file path to write results",
 }
 
-_ID = {
+_ID: _ArgSpec = {
     "flags": ["--id"],
     "type": str,
     "required": True,
     "help": "Identifier or Stable ID (e.g. TP53, R-HSA-69278)",
 }
 
-_TOKEN = {
+_TOKEN: _ArgSpec = {
     "flags": ["--token"],
     "type": str,
     "required": True,
     "help": "Analysis session token (returned from analysis summary)",
 }
 
-_PATHWAY = {
+_PATHWAY: _ArgSpec = {
     "flags": ["--pathway"],
     "type": str,
     "required": True,
     "help": "Pathway Stable ID (e.g. R-HSA-69278)",
 }
 
-_RESOURCE = {
+_RESOURCE: _ArgSpec = {
     "flags": ["--resource"],
     "type": str,
     "default": None,
     "help": "Resource filter (e.g. TOTAL, UNIPROT, ENSEMBL, CHEBI)",
 }
 
-_RESOURCE_DEFAULT_TOTAL = {
+_RESOURCE_DEFAULT_TOTAL: _ArgSpec = {
     "flags": ["--resource"],
     "type": str,
     "default": "TOTAL",
     "help": "Resource name (default: TOTAL)",
 }
 
-def _filename_arg(default: str, prefix: str = "Output") -> dict[str, typing.Any]:
+def _filename_arg(default: str, prefix: str = "Output") -> _ArgSpec:
     return {
         "flags": ["--filename"],
         "type": str,
@@ -656,42 +691,42 @@ def _filename_arg(default: str, prefix: str = "Output") -> dict[str, typing.Any]
     }
 
 
-_SPECIES_FILTER = {
+_SPECIES_FILTER: _ArgSpec = {
     "flags": ["--species-filter"],
     "type": str,
     "required": True,
     "help": "Species Taxon ID or name to filter by",
 }
 
-_SPECIES_ID_REQUIRED = {
+_SPECIES_ID_REQUIRED: _ArgSpec = {
     "flags": ["--species-id"],
     "type": str,
     "required": True,
     "help": "Target species Taxon ID for comparison (e.g. 4932 for Yeast)",
 }
 
-_SPECIES_NAME_DEFAULT_HUMAN = {
+_SPECIES_NAME_DEFAULT_HUMAN: _ArgSpec = {
     "flags": ["--species-name"],
     "type": str,
     "default": DEFAULT_SPECIES,
     "help": f"Species name (default: '{DEFAULT_SPECIES}')",
 }
 
-_SPECIES_DEFAULT_HUMAN = {
+_SPECIES_DEFAULT_HUMAN: _ArgSpec = {
     "flags": ["--species"],
     "type": str,
     "default": DEFAULT_SPECIES,
     "help": f"Species name (default: '{DEFAULT_SPECIES}')",
 }
 
-_SPECIES = {
+_SPECIES: _ArgSpec = {
     "flags": ["--species"],
     "type": str,
     "default": None,
     "help": "Species filter (e.g. 9606 or 'Homo sapiens')",
 }
 
-_PAGE_SIZE = {
+_PAGE_SIZE: _ArgSpec = {
     "flags": ["--page-size", "--limit"],
     "type": _positive_int,
     "default": None,
@@ -699,7 +734,7 @@ _PAGE_SIZE = {
     "help": "Number of results per page (alias: --limit)",
 }
 
-_PAGE = {
+_PAGE: _ArgSpec = {
     "flags": ["--page", "--offset"],
     "type": _positive_int,
     "default": None,
@@ -707,7 +742,7 @@ _PAGE = {
     "help": "1-based page number (alias: --offset)",
 }
 
-_SORT_BY = {
+_SORT_BY: _ArgSpec = {
     "flags": ["--sort-by"],
     "type": str,
     "default": None,
@@ -715,7 +750,7 @@ _SORT_BY = {
     "help": "Sort criteria for pathway results",
 }
 
-_ORDER = {
+_ORDER: _ArgSpec = {
     "flags": ["--order"],
     "type": str,
     "default": None,
@@ -723,63 +758,63 @@ _ORDER = {
     "help": "Sort order (ASC or DESC)",
 }
 
-_P_VALUE = {
+_P_VALUE: _ArgSpec = {
     "flags": ["--p-value"],
     "type": _unit_float,
     "default": None,
     "help": "P-value threshold filter (0.0 to 1.0)",
 }
 
-_FDR = {
+_FDR: _ArgSpec = {
     "flags": ["--fdr"],
     "type": _unit_float,
     "default": None,
     "help": "False Discovery Rate (FDR) threshold filter (0.0 to 1.0)",
 }
 
-_INTERACTORS = {
+_INTERACTORS: _ArgSpec = {
     "flags": ["--interactors"],
     "action": "store_true",
     "default": None,
     "help": "Include interactors in analysis",
 }
 
-_SUMMARY = {
+_SUMMARY: _ArgSpec = {
     "flags": ["--summary"],
     "action": "store_true",
     "default": False,
     "help": "Truncate result lists for concise display",
 }
 
-_BIN_SIZE = {
+_BIN_SIZE: _ArgSpec = {
     "flags": ["--bin-size"],
     "type": _positive_int,
     "default": 10,
     "help": "Bin size for binned pathway distribution (default: 10)",
 }
 
-_INPUT_DATA = {
+_INPUT_DATA: _ArgSpec = {
     "flags": ["--data", "-d"],
     "type": str,
     "default": None,
     "help": "Inline input identifiers (comma or newline separated)",
 }
 
-_INPUT_FILE = {
+_INPUT_FILE: _ArgSpec = {
     "flags": ["--file", "-f"],
     "type": str,
     "default": None,
     "help": "Path to file containing input identifiers or dataset",
 }
 
-_URL_INPUT = {
+_URL_INPUT: _ArgSpec = {
     "flags": ["--url", "-u"],
     "type": str,
     "default": None,
     "help": "URL pointing to identifier dataset",
 }
 
-_INPUT_JSON = {
+_INPUT_JSON: _ArgSpec = {
     "flags": ["--input", "-i"],
     "type": str,
     "required": True,
@@ -787,7 +822,7 @@ _INPUT_JSON = {
     "help": "Path to Reactome analysis JSON result file",
 }
 
-_DIAGRAM_FILE = {
+_DIAGRAM_FILE: _ArgSpec = {
     "flags": ["--diagram"],
     "type": str,
     "default": None,
@@ -795,7 +830,7 @@ _DIAGRAM_FILE = {
     "help": "Optional path to exported pathway diagram image (PNG/SVG/JPG/GIF)",
 }
 
-_TITLE = {
+_TITLE: _ArgSpec = {
     "flags": ["--title"],
     "type": str,
     "default": DEFAULT_DASHBOARD_TITLE,
@@ -803,7 +838,7 @@ _TITLE = {
     "help": "Title for the dashboard",
 }
 
-_FORMAT_CHOICES = {
+_FORMAT_CHOICES: _ArgSpec = {
     "flags": ["--format"],
     "type": str,
     "default": "png",
@@ -811,14 +846,14 @@ _FORMAT_CHOICES = {
     "help": "Diagram image format (default: png)",
 }
 
-_HIGHLIGHT = {
+_HIGHLIGHT: _ArgSpec = {
     "flags": ["--highlight"],
     "type": str,
     "default": None,
     "help": "Comma-separated entities or genes to highlight on diagram",
 }
 
-_QUALITY = {
+_QUALITY: _ArgSpec = {
     "flags": ["--quality"],
     "type": int,
     "default": None,
@@ -826,42 +861,42 @@ _QUALITY = {
     "help": "Image render quality scale (1 to 10)",
 }
 
-_SEARCH_QUERY = {
+_SEARCH_QUERY: _ArgSpec = {
     "flags": ["--query", "-q"],
     "type": str,
     "required": True,
     "help": "Search query text",
 }
 
-_SEARCH_SPECIES = {
+_SEARCH_SPECIES: _ArgSpec = {
     "flags": ["--species-name"],
     "type": str,
     "default": None,
     "help": "Filter search by species name",
 }
 
-_SEARCH_TYPES = {
+_SEARCH_TYPES: _ArgSpec = {
     "flags": ["--types"],
     "type": str,
     "default": None,
     "help": "Comma-separated entry types to filter search results",
 }
 
-_SEARCH_CLUSTER = {
+_SEARCH_CLUSTER: _ArgSpec = {
     "flags": ["--cluster"],
     "action": "store_true",
     "default": None,
     "help": "Cluster search results",
 }
 
-_SEARCH_START = {
+_SEARCH_START: _ArgSpec = {
     "flags": ["--start"],
     "type": _non_negative_int,
     "default": None,
     "help": "Start index row for search pagination",
 }
 
-_SEARCH_ROWS = {
+_SEARCH_ROWS: _ArgSpec = {
     "flags": ["--rows"],
     "type": _positive_int,
     "default": None,
@@ -869,7 +904,7 @@ _SEARCH_ROWS = {
 }
 
 # Common arg groupings
-_COMMON_ANALYSIS_ARGS = [
+_COMMON_ANALYSIS_ARGS: list[_ArgSpec] = [
     _OUT,
     _PAGE_SIZE,
     _PAGE,
@@ -883,12 +918,12 @@ _COMMON_ANALYSIS_ARGS = [
     _SUMMARY,
 ]
 
-_DATA_OR_FILE_ARGS = [
+_DATA_OR_FILE_ARGS: list[_ArgSpec] = [
     _INPUT_DATA,
     _INPUT_FILE,
 ]
 
-_URL_ARGS = [
+_URL_ARGS: list[_ArgSpec] = [
     _URL_INPUT,
     _INPUT_DATA,
 ]
@@ -897,7 +932,7 @@ _URL_ARGS = [
 # Complete COMMANDS Catalog
 # ==============================================================================
 
-COMMANDS: list[dict[str, typing.Any]] = [
+COMMANDS: list[_CommandSpec] = [
     # Domain 1: Database Information
     {
         "name": "db-name",
@@ -1244,8 +1279,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
         "path": "/import/form",
         "method": "POST",
         "base": "analysis",
-        "input_type": "multipart",
-        "multipart_json": True,
+        "input_type": "multipart_json",
         "handler": "json",
         "accept": "application/json",
         "args": _DATA_OR_FILE_ARGS + [_OUT],
@@ -1441,7 +1475,7 @@ COMMANDS: list[dict[str, typing.Any]] = [
     },
 ]
 
-_COMMAND_MAP: dict[str, dict[str, typing.Any]] = {c["name"]: c for c in COMMANDS}
+_COMMAND_MAP: dict[str, _CommandSpec] = {c["name"]: c for c in COMMANDS}
 
 
 def _build_parser(subcommand: str | None = None) -> argparse.ArgumentParser:
@@ -1452,12 +1486,13 @@ def _build_parser(subcommand: str | None = None) -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
-    commands = (_COMMAND_MAP[subcommand],) if subcommand in _COMMAND_MAP else COMMANDS
+    selected = _COMMAND_MAP.get(subcommand) if subcommand is not None else None
+    commands: typing.Sequence[_CommandSpec] = (selected,) if selected is not None else COMMANDS
     for cmd in commands:
         sp = subparsers.add_parser(cmd["name"], help=cmd.get("help", ""))
         for arg_spec in cmd.get("args", []):
             flags = arg_spec["flags"]
-            kwargs = {k: v for k, v in arg_spec.items() if k != "flags"}
+            kwargs: dict[str, typing.Any] = {k: v for k, v in arg_spec.items() if k != "flags"}
             sp.add_argument(*flags, **kwargs)
 
     return parser

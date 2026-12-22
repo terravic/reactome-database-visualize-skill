@@ -7,16 +7,37 @@ statistical charts, sortable data tables, and an interactive pan/zoom pathway di
 from __future__ import annotations
 
 import base64
+import errno
 import html
 import json
 import os
 import pathlib
 import re
 import stat
+import types
 import typing
 import xml.etree.ElementTree as ET
 
+_fcntl: types.ModuleType | None
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
+
 DEFAULT_DASHBOARD_TITLE = "Reactome Pathway Analysis Dashboard"
+DEFAULT_MAX_INPUT_BYTES = 50 * 1024 * 1024  # 50 MiB
+_READ_CHUNK_SIZE = 64 * 1024  # 64 KiB
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_OPEN_FLAGS = (
+    os.O_RDONLY
+    | _O_NONBLOCK
+    | getattr(os, "O_NOCTTY", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+    | getattr(os, "O_BINARY", 0)
+)
+_NON_REGULAR_ERRNOS = frozenset(
+    code for name in ("ENXIO", "EOPNOTSUPP") if (code := getattr(errno, name, None)) is not None
+)
 
 ET.register_namespace("", "http://www.w3.org/2000/svg")
 ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
@@ -116,6 +137,69 @@ def _sanitize_svg(svg_text: str) -> bytes:
     return ET.tostring(root, encoding="utf-8", xml_declaration=False)
 
 
+def read_regular_file_bytes(
+    path: pathlib.Path,
+    not_found_message: str,
+    *,
+    max_bytes: int | None = DEFAULT_MAX_INPUT_BYTES,
+) -> bytes:
+    """Open and read a regular file as raw bytes safely without TOCTOU pre-checks."""
+    if max_bytes is not None and (
+        isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0
+    ):
+        raise ValueError("max_bytes must be a non-negative integer or None.")
+
+    try:
+        fd = os.open(path, _OPEN_FLAGS)
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as err:
+        raise ValueError(not_found_message) from err
+    except PermissionError as err:
+        # Windows raises PermissionError instead of IsADirectoryError when opening a directory.
+        try:
+            is_dir = path.is_dir()
+        except OSError:
+            is_dir = False
+        if is_dir:
+            raise ValueError(not_found_message) from err
+        raise
+    except OSError as err:
+        if err.errno in _NON_REGULAR_ERRNOS:
+            raise ValueError(not_found_message) from err
+        raise
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(not_found_message)
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise ValueError(f"File exceeds maximum allowed size ({max_bytes} bytes): {path}")
+        if _fcntl is not None and _O_NONBLOCK:
+            flags = _fcntl.fcntl(fd, _fcntl.F_GETFL)
+            if flags & _O_NONBLOCK:
+                _fcntl.fcntl(fd, _fcntl.F_SETFL, flags & ~_O_NONBLOCK)
+        fh = os.fdopen(fd, "rb")
+        fd = -1  # Ownership transferred to fh.
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    with fh:
+        if max_bytes is None:
+            return fh.read()
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while True:
+            chunk = fh.read(min(_READ_CHUNK_SIZE, limit - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"File exceeds maximum allowed size ({max_bytes} bytes): {path}")
+            chunks.append(chunk)
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
 def _render_diagram_element(diagram_path: str | None) -> str:
     """Read, validate (and sanitize if SVG), and return the embedded diagram HTML element."""
     if diagram_path is None:
@@ -127,18 +211,7 @@ def _render_diagram_element(diagram_path: str | None) -> str:
         raise ValueError("--diagram path must not be empty.")
 
     diag_file = pathlib.Path(cleaned_path).expanduser()
-    try:
-        with open(diag_file, "rb") as fh:
-            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                raise ValueError(f"--diagram file not found: {diagram_path}")
-            raw_bytes = fh.read()
-    except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as err:
-        raise ValueError(f"--diagram file not found: {diagram_path}") from err
-    except PermissionError as err:
-        # Windows raises PermissionError instead of IsADirectoryError when opening a directory.
-        if diag_file.is_dir():
-            raise ValueError(f"--diagram file not found: {diagram_path}") from err
-        raise
+    raw_bytes = read_regular_file_bytes(diag_file, f"--diagram file not found: {diagram_path}")
 
     if not raw_bytes:
         raise ValueError(f"--diagram file is empty: {diagram_path}")
@@ -923,24 +996,22 @@ _HTML_AFTER_JSON = """
     }
 
     function parseEmbeddedPayload(raw) {
+      let parsed;
       try {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          return { data: {}, pathways: parsed.filter((p) => p && typeof p === "object") };
-        }
-        if (parsed && typeof parsed === "object") {
-          let rawList = [];
-          if (Array.isArray(parsed.pathways)) {
-            rawList = parsed.pathways;
-          } else if (Array.isArray(parsed.results)) {
-            rawList = parsed.results;
-          }
-          return { data: parsed, pathways: rawList.filter((p) => p && typeof p === "object") };
-        }
+        parsed = JSON.parse(raw);
       } catch (e) {
         console.error("Could not parse analysis data", e);
+        return { data: {}, pathways: [] };
       }
-      return { data: {}, pathways: [] };
+      if (Array.isArray(parsed)) {
+        return { data: {}, pathways: parsed.filter((p) => p && typeof p === "object") };
+      }
+      if (!parsed || typeof parsed !== "object") {
+        return { data: {}, pathways: [] };
+      }
+      const candidates = Array.isArray(parsed.pathways) ? parsed.pathways : parsed.results;
+      const rawList = Array.isArray(candidates) ? candidates : [];
+      return { data: parsed, pathways: rawList.filter((p) => p && typeof p === "object") };
     }
 
     function addUniqueIdentifier(val, seen, out) {
@@ -952,18 +1023,50 @@ _HTML_AFTER_JSON = """
       }
     }
 
-    function indexPathways(list, hasExplicitIdentifiers) {
+    function extractExpSet(pathway, onIdentifier) {
+      const expList = pathway.entities && Array.isArray(pathway.entities.exp) ? pathway.entities.exp : null;
+      if (!expList || expList.length === 0) return null;
+      const expLowerSet = new Set();
+      for (const entry of expList) {
+        if (typeof entry !== "string") continue;
+        const trimmed = entry.trim();
+        if (!trimmed) continue;
+        expLowerSet.add(trimmed.toLowerCase());
+        if (onIdentifier) onIdentifier(trimmed);
+      }
+      return expLowerSet.size > 0 ? expLowerSet : null;
+    }
+
+    function insertTopPathway(topEntries, pathway, fdr) {
+      // Maintain top-N by ascending FDR with stable tie order so table sorting cannot alter charts.
+      const sortFdr = fdr !== null ? fdr : Number.POSITIVE_INFINITY;
+      if (topEntries.length === TOP_CHART_LIMIT && sortFdr >= topEntries[TOP_CHART_LIMIT - 1].fdr) {
+        return;
+      }
+      let pos = topEntries.length;
+      while (pos > 0 && topEntries[pos - 1].fdr > sortFdr) {
+        pos -= 1;
+      }
+      topEntries.splice(pos, 0, { pathway, fdr: sortFdr });
+      if (topEntries.length > TOP_CHART_LIMIT) {
+        topEntries.pop();
+      }
+    }
+
+    function indexPathways(list, explicitIdentifiers = null) {
       pathwayMeta = new WeakMap();
       const topEntries = [];
       significantCount = 0;
 
       const seenIds = new Set();
       const derivedIds = [];
-      if (hasExplicitIdentifiers) {
-        for (const id of analysisData.identifiers) {
+      const deriveFromExp = !Array.isArray(explicitIdentifiers);
+      if (!deriveFromExp) {
+        for (const id of explicitIdentifiers) {
           addUniqueIdentifier(id, seenIds, derivedIds);
         }
       }
+      const onDerivedId = deriveFromExp ? (id) => addUniqueIdentifier(id, seenIds, derivedIds) : null;
 
       for (const p of list) {
         const fdr = entityNum(p, "fdr", null);
@@ -971,42 +1074,15 @@ _HTML_AFTER_JSON = """
           significantCount += 1;
         }
 
-        let expLowerSet = null;
-        const expList = p.entities && Array.isArray(p.entities.exp) ? p.entities.exp : null;
-        if (expList && expList.length > 0) {
-          expLowerSet = new Set();
-          for (const entry of expList) {
-            if (typeof entry !== "string") continue;
-            const trimmed = entry.trim();
-            if (!trimmed) continue;
-            expLowerSet.add(trimmed.toLowerCase());
-            if (!hasExplicitIdentifiers) {
-              addUniqueIdentifier(trimmed, seenIds, derivedIds);
-            }
-          }
-        }
-
         pathwayMeta.set(p, {
           nameLower: String(p.name || "").toLowerCase(),
           stIdLower: String(p.stId || "").toLowerCase(),
           fdr,
-          expLowerSet,
+          expLowerSet: extractExpSet(p, onDerivedId),
           rowHtml: null,
         });
 
-        // Maintain top-N by ascending FDR with stable tie order so table sorting cannot alter charts.
-        const sortFdr = fdr !== null ? fdr : Number.POSITIVE_INFINITY;
-        if (topEntries.length === TOP_CHART_LIMIT && sortFdr >= topEntries[TOP_CHART_LIMIT - 1].fdr) {
-          continue;
-        }
-        let pos = topEntries.length;
-        while (pos > 0 && topEntries[pos - 1].fdr > sortFdr) {
-          pos -= 1;
-        }
-        topEntries.splice(pos, 0, { pathway: p, fdr: sortFdr });
-        if (topEntries.length > TOP_CHART_LIMIT) {
-          topEntries.pop();
-        }
+        insertTopPathway(topEntries, p, fdr);
       }
 
       top10Pathways = topEntries.map((entry) => entry.pathway);
@@ -1050,7 +1126,7 @@ _HTML_AFTER_JSON = """
       const loaded = parseEmbeddedPayload(dom.rawData.textContent);
       analysisData = loaded.data;
       pathwaysList = loaded.pathways;
-      indexPathways(pathwaysList, Array.isArray(analysisData.identifiers));
+      indexPathways(pathwaysList, analysisData.identifiers);
 
       initThemeControls();
 
@@ -1365,9 +1441,10 @@ _HTML_AFTER_JSON = """
 
     function updateSortHeaderAria() {
       if (typeof document.querySelectorAll !== "function") return;
+      const activeDir = sortAsc ? "ascending" : "descending";
       for (const th of document.querySelectorAll("th[data-sort-col]")) {
         const idx = Number(th.getAttribute("data-sort-col"));
-        th.setAttribute("aria-sort", idx === sortColumn ? (sortAsc ? "ascending" : "descending") : "none");
+        th.setAttribute("aria-sort", idx === sortColumn ? activeDir : "none");
       }
     }
 
